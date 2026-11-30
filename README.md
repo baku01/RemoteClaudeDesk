@@ -101,7 +101,7 @@ que o atualizador usa. Pull requests só passam pelas verificações.
 - **Minor ou major:** em Actions → CI/CD → *Run workflow*, escolha `minor` ou `major`. Outra
   opção é subir `version` em `Cargo.toml`, que funciona como piso: com `1.0.0` lá, a próxima
   release é `v1.0.0`.
-- **Sem release:** inclua `[skip release]` na mensagem do commit. Mudanças só em `.md` também não
+- **Sem release:** inclua `[skip release]` na primeira linha da mensagem do commit. Mudanças só em `.md` também não
   geram release.
 
 Para ver qual seria a próxima versão: `scripts/next-version.sh` (com as tags atualizadas, `git

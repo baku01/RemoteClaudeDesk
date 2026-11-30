@@ -5,7 +5,7 @@
 #
 # - Patch bump by default. "Run workflow" (workflow_dispatch) can pick minor or major, and
 #   [workspace.package] version in Cargo.toml is a floor (set 1.0.0 to release 1.0.0).
-# - "[skip release]" in the commit message checks without releasing.
+# - "[skip release]" in the commit's first line checks without releasing.
 name: CI/CD
 
 on:
@@ -77,10 +77,7 @@ jobs:
 
   version:
     needs: check
-    if: >-
-      github.ref == 'refs/heads/main' &&
-      (github.event_name == 'workflow_dispatch' ||
-       (github.event_name == 'push' && !contains(github.event.head_commit.message, '[skip release]')))
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.next.outputs.version }}
@@ -89,10 +86,17 @@ jobs:
         with:
           fetch-depth: 0 # the tags
 
+      # No version output means no release; build and publish are then skipped.
       - id: next
         env:
           BUMP: ${{ inputs.bump || 'patch' }}
         run: |
+          # Only the subject line counts, so a body may mention the marker.
+          subject=$(git log -1 --format=%s "$GITHUB_SHA")
+          if [ "$GITHUB_EVENT_NAME" = push ] && [[ "$subject" == *"[skip release]"* ]]; then
+            echo "::notice::[skip release] in the commit subject: no release"
+            exit 0
+          fi
           version=$(scripts/next-version.sh "$BUMP")
           if git rev-parse -q --verify "refs/tags/v$version" >/dev/null; then
             echo "::error::tag v$version already exists"
@@ -104,6 +108,7 @@ jobs:
   build:
     name: build ${{ matrix.label }}
     needs: version
+    if: needs.version.outputs.version != ''
     strategy:
       fail-fast: true # a release ships every platform or none
       matrix:
