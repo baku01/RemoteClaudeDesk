@@ -1,53 +1,72 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
   <defs>
+    <!-- Deep obsidian-slate surface with subtle top-to-bottom satin sheen -->
     <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#15181e"/>
-      <stop offset="100%" stop-color="#090b0f"/>
+      <stop offset="0%" stop-color="#1e222b"/>
+      <stop offset="55%" stop-color="#12151b"/>
+      <stop offset="100%" stop-color="#0b0d12"/>
     </linearGradient>
+    <!-- Crisp subtle inner highlight bevel -->
     <linearGradient id="rim" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.16"/>
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.22"/>
+      <stop offset="45%" stop-color="#ffffff" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0.10"/>
+    </linearGradient>
+    <!-- Subtle inner inset frame line (architectural craft) -->
+    <linearGradient id="innerFrame" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.09"/>
       <stop offset="100%" stop-color="#ffffff" stop-opacity="0.03"/>
     </linearGradient>
-    <linearGradient id="strokeBright" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#ffffff"/>
-      <stop offset="100%" stop-color="#d8dee9"/>
-    </linearGradient>
-    <linearGradient id="strokeInner" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#dce2ec" stop-opacity="0.92"/>
-      <stop offset="100%" stop-color="#8b95a7" stop-opacity="0.65"/>
-    </linearGradient>
-    <radialGradient id="glow" cx="50%" cy="50%" r="45%">
-      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.09"/>
-      <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+    <!-- Ambient soft core glow -->
+    <radialGradient id="coreGlow" cx="50%" cy="50%" r="42%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.14"/>
+      <stop offset="60%" stop-color="#9ab8e8" stop-opacity="0.04"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0"/>
     </radialGradient>
+    <!-- Primary bright white-silver geometric stroke -->
+    <linearGradient id="primaryStroke" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="100%" stop-color="#cfd6e2"/>
+    </linearGradient>
+    <!-- Secondary nested stroke with cool depth -->
+    <linearGradient id="secondaryStroke" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#b8c3d4" stop-opacity="0.92"/>
+      <stop offset="100%" stop-color="#6e7a8e" stop-opacity="0.72"/>
+    </linearGradient>
+    <!-- Subtle soft drop shadow for macOS icon grid -->
+    <filter id="tileShadow" x="-12%" y="-10%" width="124%" height="128%">
+      <feDropShadow dx="0" dy="14" stdDeviation="18" flood-color="#000000" flood-opacity="0.38"/>
+    </filter>
   </defs>
 
-  <!-- macOS squircle-proportioned rounded tile -->
-  <rect x="76" y="76" width="872" height="872" rx="196" fill="url(#bg)"/>
-  <rect x="76" y="76" width="872" height="872" rx="196" fill="url(#glow)"/>
-  <rect x="80" y="80" width="864" height="864" rx="192" fill="none" stroke="url(#rim)" stroke-width="4"/>
+  <!-- Exact Apple macOS icon template bounds: 824x824 at (100,100), rx=185 -->
+  <g filter="url(#tileShadow)">
+    <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#bg)"/>
+  </g>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#coreGlow)"/>
+  <!-- Outer precision rim -->
+  <rect x="103" y="103" width="818" height="818" rx="182" fill="none" stroke="url(#rim)" stroke-width="5"/>
+  <!-- Architectural recessed inner contour -->
+  <rect x="132" y="132" width="760" height="760" rx="154" fill="none" stroke="url(#innerFrame)" stroke-width="3"/>
 
-  <!-- Precision concentric remote-portal geometry (original monogram, white-on-obsidian line art) -->
+  <!-- Emblem: Twin opposing nested terminal/relay chevrons (> · <) + central 4-point spark -->
+  <!-- Completely original geometry: symbolizes direct local<->remote terminal link + Claude -->
   <g fill="none" stroke-linecap="round" stroke-linejoin="round">
-    <!-- Top-left outer frame (local desk) -->
-    <path d="M 276 628 L 276 312 Q 276 276 312 276 L 628 276" stroke="url(#strokeBright)" stroke-width="40"/>
-    <!-- Top-left nested inner frame -->
-    <path d="M 358 546 L 358 380 Q 358 358 380 358 L 546 358" stroke="url(#strokeInner)" stroke-width="32"/>
+    <!-- Left outer chevron (local controller prompt) -->
+    <path d="M 272 324 L 414 512 L 272 700" stroke="url(#primaryStroke)" stroke-width="46"/>
+    <!-- Left nested inner chevron -->
+    <path d="M 236 414 L 312 512 L 236 610" stroke="url(#secondaryStroke)" stroke-width="30"/>
 
-    <!-- Bottom-right outer frame (remote desk) -->
-    <path d="M 748 396 L 748 712 Q 748 748 712 748 L 396 748" stroke="url(#strokeBright)" stroke-width="40"/>
-    <!-- Bottom-right nested inner frame -->
-    <path d="M 666 478 L 666 644 Q 666 666 644 666 L 478 666" stroke="url(#strokeInner)" stroke-width="32"/>
+    <!-- Right outer chevron (remote host endpoint) -->
+    <path d="M 752 324 L 610 512 L 752 700" stroke="url(#primaryStroke)" stroke-width="46"/>
+    <!-- Right nested inner chevron -->
+    <path d="M 788 414 L 712 512 L 788 610" stroke="url(#secondaryStroke)" stroke-width="30"/>
 
-    <!-- Direct peer-to-peer diagonal link bridging both nested portals -->
-    <line x1="358" y1="666" x2="666" y2="358" stroke="url(#strokeBright)" stroke-width="38"/>
+    <!-- Top & bottom subtle signal arcs uniting the two peers -->
+    <path d="M 426 286 Q 512 240 598 286" stroke="url(#secondaryStroke)" stroke-width="26"/>
+    <path d="M 426 738 Q 512 784 598 738" stroke="url(#secondaryStroke)" stroke-width="26"/>
 
-    <!-- Precision corner nodes at endpoints of the link -->
-    <circle cx="358" cy="666" r="22" fill="#f5f7fb" stroke="none"/>
-    <circle cx="666" cy="358" r="22" fill="#f5f7fb" stroke="none"/>
-
-    <!-- Central secure session core ring -->
-    <circle cx="512" cy="512" r="56" fill="#0d0f14" stroke="url(#strokeBright)" stroke-width="30"/>
-    <circle cx="512" cy="512" r="16" fill="#ffffff" stroke="none"/>
+    <!-- Central Claude 4-point geometric spark (crisp breathing room from chevrons) -->
+    <path d="M 512 436 L 533 491 L 588 512 L 533 533 L 512 588 L 491 533 L 436 512 L 491 491 Z" fill="url(#primaryStroke)" stroke="none"/>
   </g>
 </svg>

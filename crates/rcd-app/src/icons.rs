@@ -81,9 +81,9 @@ impl Icon {
 
     fn body(self) -> &'static str {
         match self {
-            // Precision nested remote-portal monogram: two linked frames bridged through a central node.
+            // Twin opposing nested chevrons (> · <) + central 4-point spark (matches app icon).
             Icon::Logo => {
-                r#"<path d="M2.2 10.6V3.4c0-.7.5-1.2 1.2-1.2h7.2" stroke-width="1.4"/><path d="M4.6 8.4V5.2c0-.3.3-.6.6-.6h3.2" stroke-width="1.3"/><path d="M13.8 5.4v7.2c0 .7-.5 1.2-1.2 1.2H5.4" stroke-width="1.4"/><path d="M11.4 7.6v3.2c0 .3-.3.6-.6.6H7.6" stroke-width="1.3"/><path d="M4.6 11.4L11.4 4.6" stroke-width="1.45"/><circle cx="8" cy="8" r="1.1" fill="black" stroke="none"/>"#
+                r#"<path d="M3.2 4.2L6.2 8l-3 3.8M1.8 6l1.8 2-1.8 2M12.8 4.2L9.8 8l3 3.8M14.2 6l-1.8 2 1.8 2" stroke-width="1.35"/><path d="M8 5.9l.6 1.5L10.1 8l-1.5.6L8 10.1l-.6-1.5L5.9 8l1.5-.6z" fill="black" stroke="none"/>"#
             }
             Icon::Folder => {
                 r#"<path d="M1.8 4.2c0-.6.5-1.1 1.1-1.1h3l1.4 1.5h5.8c.6 0 1.1.5 1.1 1.1v6.4c0 .6-.5 1.1-1.1 1.1H2.9c-.6 0-1.1-.5-1.1-1.1z"/>"#

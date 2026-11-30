@@ -3,6 +3,9 @@
 
 fn main() {
     println!("cargo:rerun-if-changed=../../packaging/windows/AppIcon.ico");
+    println!("cargo:rerun-if-changed=../../packaging/macos/AppIcon.icns");
+    println!("cargo:rerun-if-changed=../../packaging/macos/AppIcon512.png");
+    println!("cargo:rerun-if-changed=../../packaging/macos/Info.plist");
 
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;

@@ -11,6 +11,7 @@ mod home;
 mod icons;
 mod markdown;
 mod menus;
+mod platform_icon;
 mod selectable_text;
 mod terminal_view;
 mod text_field;
@@ -38,6 +39,7 @@ fn main() {
     let handle = runtime.handle().clone();
 
     Application::new().with_assets(icons::Assets).run(move |cx: &mut App| {
+        platform_icon::init();
         theme::init_fonts(&cx.text_system().all_font_names());
         text_field::bind_keys(cx);
         selectable_text::bind_keys(cx);
