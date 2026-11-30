@@ -1,6 +1,6 @@
 //! Self-update from this repository's GitHub Releases.
 //!
-//! Every release (see `.github/workflows/release.yml`) carries, per platform, the bare
+//! Every release (see `.github/workflows/ci.yml`) carries, per platform, the bare
 //! executable `remote-claude-desk-<target triple>[.exe]` and its `.sha256`. The app asks the
 //! GitHub API for the latest release, and when its version is newer than the running one it
 //! downloads that executable, checks the SHA-256, and swaps it for the running one
@@ -12,7 +12,12 @@ use std::path::PathBuf;
 use anyhow::{anyhow, bail, Context as _, Result};
 use serde::Deserialize;
 
-pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// The release this binary was built as. CI numbers each release from the previous tag and
+/// passes it in `RCD_VERSION`; local builds report the workspace version.
+pub const CURRENT_VERSION: &str = match option_env!("RCD_VERSION") {
+    Some(v) => v,
+    None => env!("CARGO_PKG_VERSION"),
+};
 /// Set by the build script from the compiler's target, e.g. `aarch64-apple-darwin`.
 pub const TARGET: &str = env!("RCD_TARGET");
 

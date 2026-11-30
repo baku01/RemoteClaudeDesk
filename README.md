@@ -92,11 +92,17 @@ No Windows, precisa do Windows SDK (o `fxc.exe`); se o GPUI não o encontrar, de
 
 ## Releases
 
-Suba a versão em `Cargo.toml` (`[workspace.package] version`), faça o commit e crie a tag:
+São automáticas. Cada push na `main` que passa nas verificações vira uma release: o workflow
+`CI/CD` calcula a próxima versão a partir da última tag, compila macOS (Apple Silicon e Intel) e
+Windows com essa versão embutida, cria a tag e publica a release com os `.zip` e os executáveis
+que o atualizador usa. Pull requests só passam pelas verificações.
 
-```sh
-git tag v0.2.0 && git push origin v0.2.0
-```
+- **Patch por padrão:** `v0.1.0` → `v0.1.1` → `v0.1.2`.
+- **Minor ou major:** em Actions → CI/CD → *Run workflow*, escolha `minor` ou `major`. Outra
+  opção é subir `version` em `Cargo.toml`, que funciona como piso: com `1.0.0` lá, a próxima
+  release é `v1.0.0`.
+- **Sem release:** inclua `[skip release]` na mensagem do commit. Mudanças só em `.md` também não
+  geram release.
 
-O workflow `Release` compila macOS (Apple Silicon e Intel) e Windows e publica a release com os
-`.zip` e os executáveis que o atualizador usa.
+Para ver qual seria a próxima versão: `scripts/next-version.sh` (com as tags atualizadas, `git
+fetch --tags`).

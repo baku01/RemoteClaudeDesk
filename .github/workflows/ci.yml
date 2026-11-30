@@ -1,13 +1,34 @@
-name: CI
+# Checks every push and pull request. Each push to main that passes then becomes a release:
+# the next version is computed from the latest tag (scripts/next-version.sh), built into the
+# binaries, tagged and published. Installed apps update from these releases
+# (crates/rcd-core/src/update.rs).
+#
+# - Patch bump by default. "Run workflow" (workflow_dispatch) can pick minor or major, and
+#   [workspace.package] version in Cargo.toml is a floor (set 1.0.0 to release 1.0.0).
+# - "[skip release]" in the commit message checks without releasing.
+name: CI/CD
 
 on:
   push:
     branches: [main]
+    paths-ignore: ["**.md", "LICENSE"]
   pull_request:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: Which part of the version to raise
+        type: choice
+        options: [patch, minor, major]
+        default: patch
 
+# One run per branch at a time. On main, runs queue instead of cancelling each other, so a
+# release is never cut off halfway and versions follow the order of the pushes.
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -49,5 +70,105 @@ jobs:
       - name: Test
         run: cargo test --workspace --locked
 
+      # On main the release builds below compile the app; pull requests build it here.
       - name: Build the app
+        if: github.event_name == 'pull_request'
         run: cargo build -p rcd-app --locked
+
+  version:
+    needs: check
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event_name == 'push' && !contains(github.event.head_commit.message, '[skip release]')))
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.next.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # the tags
+
+      - id: next
+        env:
+          BUMP: ${{ inputs.bump || 'patch' }}
+        run: |
+          version=$(scripts/next-version.sh "$BUMP")
+          if git rev-parse -q --verify "refs/tags/v$version" >/dev/null; then
+            echo "::error::tag v$version already exists"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "### Release v$version" >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    name: build ${{ matrix.label }}
+    needs: version
+    strategy:
+      fail-fast: true # a release ships every platform or none
+      matrix:
+        include:
+          - { os: macos-latest, target: aarch64-apple-darwin, label: macos-apple-silicon }
+          - { os: macos-latest, target: x86_64-apple-darwin, label: macos-intel }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, label: windows-x64 }
+    runs-on: ${{ matrix.os }}
+    env:
+      # Baked into the binary: what it reports as its version, and where it looks for updates.
+      RCD_VERSION: ${{ needs.version.outputs.version }}
+      RCD_UPDATE_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Locate fxc.exe
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $fxc = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\fxc.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $fxc) { throw "fxc.exe not found" }
+          "GPUI_FXC_PATH=$($fxc.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Build
+        run: cargo build --release --locked -p rcd-app --target ${{ matrix.target }}
+
+      - name: Package
+        shell: bash
+        run: scripts/package.sh "${{ matrix.target }}" "${{ matrix.label }}" "$RCD_VERSION"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.label }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    needs: [version, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # creates the tag and the release
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      # Creates the tag on the commit that was built. Tags pushed with this token start no
+      # workflow, so a release never triggers another run.
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          ls -l dist
+          gh release create "v$VERSION" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "RemoteClaudeDesk v$VERSION" \
+            --generate-notes
