@@ -44,6 +44,7 @@ case "$target" in
     app="$staging/RemoteClaudeDesk.app"
     mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
     cp "$exe" "$app/Contents/MacOS/$bin"
+    cp packaging/macos/AppIcon.icns "$app/Contents/Resources/AppIcon.icns"
     sed "s/__VERSION__/$version/g" packaging/macos/Info.plist > "$app/Contents/Info.plist"
     plutil -lint "$app/Contents/Info.plist"
     # Sign the bundle as a whole too: Gatekeeper verifies it (Info.plist included) on first open.

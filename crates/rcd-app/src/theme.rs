@@ -38,14 +38,22 @@ pub fn color(hex: u32) -> Hsla {
 pub const BG: u32 = 0x24272d; // panes, editor, status bar
 pub const BAR: u32 = 0x282a30; // tab bars and pane headers
 pub const BORDER: u32 = 0x2c2f37;
+pub const BORDER_STRONG: u32 = 0x3b404b;
 pub const ACTIVE_LINE: u32 = 0x292c34;
 pub const SELECTED: u32 = 0x3d414b; // selected tree row
 pub const HOVER: u32 = 0x30333b;
 pub const HOVER_STRONG: u32 = 0x373b44; // hover over an already raised surface (popovers, active toggles)
 pub const ELEVATED: u32 = 0x2b2e35; // dialogs, input boxes
+pub const CARD: u32 = 0x262930; // subtle cards (user messages, code blocks)
+pub const THINKING_BG: u32 = 0x21242b; // model reasoning block surface
+pub const INLINE_CODE_BG: u32 = 0x323640; // inline `code` chip
 pub const FOCUS_BORDER: u32 = 0x4d6f94; // the input that has the keyboard
 pub const ADDED_BG: u32 = 0x232e2a; // added lines in diffs
 pub const REMOVED_BG: u32 = 0x33272b;
+pub const WARNING_BG: u32 = 0x322d22;
+pub const SELECTION_BG: u32 = 0x3a5273; // text selection highlight
+pub const MATCH_BG: u32 = 0x4b4228; // find-in-file match
+pub const MATCH_ACTIVE_BG: u32 = 0x6f5b28; // current find-in-file match
 
 // Text
 pub const TEXT: u32 = 0xc8ccd4;
@@ -60,6 +68,7 @@ pub const ACCENT: u32 = 0x74ade8;
 pub const GREEN: u32 = 0x98b577;
 pub const RED: u32 = 0xc66f6f;
 pub const YELLOW: u32 = 0xdec184;
+pub const PURPLE: u32 = 0xb477cf;
 pub const KEYWORD: u32 = 0xb477cf;
 pub const FUNCTION: u32 = 0x73ade9;
 pub const TYPE: u32 = 0x6eb4bf;
@@ -68,19 +77,21 @@ pub const STRING: u32 = 0xa1c181;
 pub const COMMENT: u32 = 0x6b7079;
 pub const PROPERTY: u32 = 0x74ade8;
 
-pub const BAR_HEIGHT: Pixels = px(30.);
-pub const TITLE_BAR_HEIGHT: Pixels = px(36.);
-pub const STATUS_HEIGHT: Pixels = px(30.);
-pub const TREE_WIDTH: Pixels = px(236.);
-pub const TREE_ROW: Pixels = px(22.);
-pub const TREE_INDENT: f32 = 15.;
+pub const BAR_HEIGHT: Pixels = px(32.);
+pub const TITLE_BAR_HEIGHT: Pixels = px(38.);
+pub const STATUS_HEIGHT: Pixels = px(28.);
+pub const TREE_WIDTH: Pixels = px(252.);
+pub const TREE_MIN_WIDTH: Pixels = px(180.);
+pub const TREE_MAX_WIDTH: Pixels = px(440.);
+pub const TREE_ROW: Pixels = px(24.);
+pub const TREE_INDENT: f32 = 14.;
 
 pub const UI_TEXT: Pixels = px(13.);
 pub const UI_SMALL: Pixels = px(12.);
-pub const PROSE_TEXT: Pixels = px(15.);
-pub const CODE_TEXT: Pixels = px(15.);
-pub const CODE_LINE: Pixels = px(22.);
-pub const GUTTER: Pixels = px(66.);
+pub const PROSE_TEXT: Pixels = px(14.);
+pub const CODE_TEXT: Pixels = px(13.5);
+pub const CODE_LINE: Pixels = px(21.);
+pub const GUTTER: Pixels = px(56.);
 
 /// Delta's code font is a 0.6 em monospace with ligatures; JetBrains Mono matches it.
 pub fn code_font() -> &'static str {

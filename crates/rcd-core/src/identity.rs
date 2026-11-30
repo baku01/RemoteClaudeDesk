@@ -165,6 +165,83 @@ pub mod known_hosts {
     }
 }
 
+/// Recently accessed computers, shown on the home screen for quick reconnect.
+pub mod recent_hosts {
+    use anyhow::Result;
+    use serde::{Deserialize, Serialize};
+
+    const MAX_RECENT: usize = 8;
+
+    #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+    pub struct RecentHost {
+        pub id: String,
+        pub name: String,
+        pub os: String,
+        pub last_connected: u64,
+    }
+
+    fn path() -> Result<std::path::PathBuf> {
+        Ok(super::config_dir()?.join("recent_hosts.json"))
+    }
+
+    fn now_secs() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    }
+
+    pub fn load() -> Vec<RecentHost> {
+        let mut list: Vec<RecentHost> = path()
+            .ok()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default();
+        list.sort_by_key(|b| std::cmp::Reverse(b.last_connected));
+        list.truncate(MAX_RECENT);
+        list
+    }
+
+    fn save(list: &[RecentHost]) {
+        if let (Ok(path), Ok(text)) = (path(), serde_json::to_string_pretty(list)) {
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let _ = std::fs::write(path, text);
+        }
+    }
+
+    pub fn remember(id: &str, name: &str, os: &str) {
+        let id = super::normalize_id(id);
+        if !super::is_valid_id(&id) {
+            return;
+        }
+        let mut list = load();
+        list.retain(|h| h.id != id);
+        list.insert(
+            0,
+            RecentHost {
+                id,
+                name: name.to_string(),
+                os: os.to_string(),
+                last_connected: now_secs(),
+            },
+        );
+        list.truncate(MAX_RECENT);
+        save(&list);
+    }
+
+    pub fn remove(id: &str) {
+        let id = super::normalize_id(id);
+        let mut list = load();
+        let before = list.len();
+        list.retain(|h| h.id != id);
+        if list.len() != before {
+            save(&list);
+        }
+    }
+}
+
 pub fn is_valid_id(id: &str) -> bool {
     id.len() == 9 && id.bytes().all(|b| b.is_ascii_digit()) && !id.starts_with('0')
 }

@@ -1,30 +1,34 @@
-//! The window: thread pane (Claude, or the home screen), editor pane (remote files and the
-//! terminal), and the remote file tree, laid out like Delta. This module owns the state and
-//! the bridge between the Tokio side (host, session, agent) and GPUI; `thread`, `editor` and
-//! `tree` render the panes.
+//! The window: thread pane (Claude, or the home dashboard), editor pane (remote files and the
+//! terminal), and the remote file tree, with resizable split panes. This module owns the state
+//! and the bridge between the Tokio side (host, session, agent) and GPUI.
+
+use std::time::Instant;
 
 use gpui::{
-    div, prelude::*, px, Animation, AnimationExt as _, AsyncWindowContext, Context, Entity, Focusable, FontWeight, SharedString,
-    Subscription, Task, WeakEntity, Window,
+    actions, div, prelude::*, px, Animation, AnimationExt as _, AsyncWindowContext, Context, CursorStyle, Entity, FocusHandle, Focusable,
+    FontWeight, MouseButton, MouseMoveEvent, Pixels, SharedString, Subscription, Task, WeakEntity, Window,
 };
-use rcd_core::agent::{Agent, AgentConfig, AgentEvent};
+use rcd_core::agent::{self, Agent, AgentConfig, AgentEvent};
 use rcd_core::controller::{self, ConnectStatus, RemoteSession, SessionEvent};
 use rcd_core::host::{self, Activity, ConnectionRequest, HostConfig, HostEvent, HostHandle};
-use rcd_core::identity::{self, Identity};
+use rcd_core::identity::{self, recent_hosts, Identity};
 use rcd_core::net::{NetConfig, NetStatus, Node, PathKind};
 use rcd_core::protocol::{HostInfo, Op, DEFAULT_PORT, DISCOVERY_PORT};
 use rcd_core::tools::Outcome;
 use tokio::sync::mpsc;
 
-use crate::editor::Tab;
+use crate::editor::{EditorCloseFind, EditorCloseTab, EditorFind, FindState, Tab};
 use crate::icons::{icon, Icon};
 use crate::menus::{ToggleEditor, ToggleFiles};
+use crate::selectable_text::TextSelection;
 use crate::terminal_view::TerminalView;
 use crate::text_field::{TextField, TextFieldEvent};
 use crate::theme::{self, color};
-use crate::thread::{Thread, ThreadItem};
+use crate::thread::{Thread, ThreadItem, ToolState};
 use crate::tree::Tree;
 use crate::ui::{enter, ENTER};
+
+actions!(workspace, [OpenTerminal]);
 
 pub enum UpdateState {
     None,
@@ -42,6 +46,19 @@ pub const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 /// `high`, what the proxy uses when no effort is sent.
 pub const DEFAULT_EFFORT: usize = 2;
 const HOST_LOG_LIMIT: usize = 500;
+const PROMPT_HISTORY_LIMIT: usize = 60;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResizeTarget {
+    ThreadEditor,
+    EditorTree,
+}
+
+struct ResizeDrag {
+    target: ResizeTarget,
+    start_x: Pixels,
+    start_value: f32,
+}
 
 pub enum ConnectState {
     Idle {
@@ -49,6 +66,7 @@ pub enum ConnectState {
     },
     Connecting {
         status: String,
+        verification_code: Option<String>,
         /// The attempt on Tokio; aborting it closes the socket, which withdraws the request.
         attempt: tokio::task::AbortHandle,
         _task: Task<()>,
@@ -78,6 +96,7 @@ enum AgentCommand {
         effort: Option<String>,
     },
     Cancel,
+    Reset,
 }
 
 /// Everything the Tokio side reports to the window.
@@ -93,58 +112,81 @@ pub struct Workspace {
     pub rt: tokio::runtime::Handle,
     pub my_id: String,
     identity: Identity,
-    /// This computer on the network (one UDP socket for everything). `None` if it could not
-    /// start; `host_error` says why.
     node: Option<Node>,
-    /// What the node knows about this network, for the status bar.
     pub net: NetStatus,
-    /// What the system still has to allow (shown on the home screen).
     pub permission_issues: Vec<rcd_core::permissions::Issue>,
-    /// Serving others; dropping it stops the host.
     host: Option<HostHandle>,
     pub incoming: Option<ConnectionRequest>,
-    /// Who is controlling this machine right now.
     pub hosting: Option<String>,
     pub host_log: Vec<Activity>,
     pub host_error: Option<String>,
+    pub recent_hosts: Vec<recent_hosts::RecentHost>,
+    pub proxy_online: Option<bool>,
 
     pub id_field: Entity<TextField>,
     pub composer: Entity<TextField>,
+    pub tree_filter: Entity<TextField>,
+    pub selection: Entity<TextSelection>,
+    pub editor_focus: FocusHandle,
+    pub find: FindState,
     pub connect: ConnectState,
     pub model_ix: usize,
     pub effort_ix: usize,
-    /// Where the Claude Code proxy listens, read once.
     pub proxy_url: String,
     pub id_copied: bool,
     pub _id_copied_reset: Option<Task<()>>,
-    /// A left press on the title bar that a mouse move turns into a window drag (macOS).
     pub title_bar_pressed: bool,
     pub update: UpdateState,
     pub panels: crate::menus::Panels,
     pub menu: Option<crate::menus::OpenMenu>,
     pub menus: crate::menus::MenuState,
+
+    // Resizable split panes
+    thread_ratio: f32,
+    tree_width: f32,
+    resize: Option<ResizeDrag>,
+
+    // Composer prompt history
+    prompt_history: Vec<String>,
+    prompt_history_ix: Option<usize>,
+    prompt_draft: String,
+
     _update_checks: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl Workspace {
     pub fn new(rt: tokio::runtime::Handle, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let id_field = cx.new(|cx| TextField::new("ID de 9 dígitos", false, cx).mono());
+        let id_field = cx.new(|cx| TextField::new("000 000 000", false, cx).mono());
         let composer = cx.new(|cx| TextField::new("Peça algo ao Claude na máquina remota…", true, cx));
+        let tree_filter = cx.new(|cx| TextField::new("Filtrar arquivos…", false, cx));
+        let selection = cx.new(TextSelection::new);
+        let (find, find_sub) = FindState::new(window, cx);
+
         let subscriptions = vec![
+            find_sub,
+            cx.observe(&selection, |_, _, cx| cx.notify()),
             cx.subscribe_in(&id_field, window, |this, _, ev, window, cx| {
                 if matches!(ev, TextFieldEvent::Submit) {
-                    this.start_connect(window, cx)
+                    this.start_connect(window, cx);
                 }
             }),
-            cx.subscribe_in(&composer, window, |this, _, ev, window, cx| {
-                if matches!(ev, TextFieldEvent::Submit) {
-                    this.send_prompt(window, cx)
+            cx.subscribe_in(&composer, window, |this, _, ev, window, cx| match ev {
+                TextFieldEvent::Submit => this.send_prompt(window, cx),
+                TextFieldEvent::HistoryPrev => this.composer_history(-1, cx),
+                TextFieldEvent::HistoryNext => this.composer_history(1, cx),
+                TextFieldEvent::Changed => {
+                    this.prompt_history_ix = None;
+                    cx.notify();
+                }
+            }),
+            cx.subscribe_in(&tree_filter, window, |_, _, ev, _, cx| {
+                if matches!(ev, TextFieldEvent::Changed) {
+                    cx.notify();
                 }
             }),
         ];
 
-        // Without a writable config directory the ID still works, but changes on every start.
         let identity = identity::load_or_create().unwrap_or_else(|_| Identity::generate());
         let my_id = identity.id.clone();
         let config = AgentConfig::from_env();
@@ -155,6 +197,7 @@ impl Workspace {
             .and_then(|e| EFFORTS.iter().position(|x| *x == e))
             .unwrap_or(DEFAULT_EFFORT);
         let menus = crate::menus::MenuState::new(window, cx);
+        let recent_hosts = recent_hosts::load();
 
         let mut this = Self {
             rt,
@@ -168,8 +211,14 @@ impl Workspace {
             hosting: None,
             host_log: Vec::new(),
             host_error: None,
+            recent_hosts,
+            proxy_online: None,
             id_field,
             composer,
+            tree_filter,
+            selection,
+            editor_focus: cx.focus_handle(),
+            find,
             connect: ConnectState::Idle { error: None },
             model_ix,
             effort_ix,
@@ -181,11 +230,18 @@ impl Workspace {
             panels: Default::default(),
             menu: None,
             menus,
+            thread_ratio: 0.48,
+            tree_width: f32::from(theme::TREE_WIDTH),
+            resize: None,
+            prompt_history: Vec::new(),
+            prompt_history_ix: None,
+            prompt_draft: String::new(),
             _update_checks: None,
             _subscriptions: subscriptions,
         };
         this.start_host(window, cx);
         this.check_permissions(None, cx);
+        this.check_proxy_status(cx);
         this.start_update_checks(cx);
         this.id_field.update(cx, |f, _| f.focus(window));
         this
@@ -194,7 +250,6 @@ impl Workspace {
     // ---------------------------------------------------------------------------------------
     // Tokio -> window
 
-    /// Delivers every update from `rx` to this view, on the UI thread.
     fn pump(&self, mut rx: mpsc::UnboundedReceiver<Update>, window: &mut Window, cx: &mut Context<Self>) {
         cx.spawn_in(window, async move |this: WeakEntity<Self>, cx: &mut AsyncWindowContext| {
             while let Some(update) = rx.recv().await {
@@ -207,7 +262,6 @@ impl Workspace {
     }
 
     fn apply(&mut self, update: Update, window: &mut Window, cx: &mut Context<Self>) {
-        // Terminal output only concerns the terminal view, which redraws itself.
         let terminal_only = matches!(update, Update::Session(SessionEvent::PtyOutput(_) | SessionEvent::PtyExit(_)));
         match update {
             Update::Host(ev) => self.on_host_event(ev, window),
@@ -216,6 +270,24 @@ impl Workspace {
             Update::TurnDone(error) => {
                 if let ConnectState::Connected(remote) = &mut self.connect {
                     remote.running = false;
+                    // Close any thinking block that was interrupted mid-stream.
+                    if let Some(ix) = remote
+                        .thread
+                        .rposition(|i| matches!(i, ThreadItem::Thinking { finished: false, .. }))
+                    {
+                        remote.thread.update(ix, |item| {
+                            if let ThreadItem::Thinking {
+                                finished,
+                                started_at,
+                                duration,
+                                ..
+                            } = item
+                            {
+                                *finished = true;
+                                *duration = Some(started_at.elapsed());
+                            }
+                        });
+                    }
                     if let Some(e) = error {
                         remote.thread.push(ThreadItem::Notice { text: e, error: true });
                     }
@@ -230,13 +302,23 @@ impl Workspace {
     }
 
     // ---------------------------------------------------------------------------------------
-    // Self-update from GitHub Releases
+    // Proxy check, permissions & self-update
 
-    /// Release builds look for a newer release shortly after start and then every few hours.
-    /// Development builds (`cargo run`) never replace themselves; `RCD_NO_UPDATE=1` turns it off.
-    /// Asks the system for what the app needs (prompts appear now, not mid-session), after
-    /// running `action` if given, and lists what is still missing. Off the UI thread: the
-    /// system prompts block until answered.
+    pub fn check_proxy_status(&mut self, cx: &mut Context<Self>) {
+        self.proxy_online = None;
+        let url = self.proxy_url.clone();
+        let check = self.rt.spawn(async move { agent::check_proxy(&url).await });
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            let ok = check.await.unwrap_or(false);
+            let _ = this.update(cx, |this, cx| {
+                this.proxy_online = Some(ok);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     pub fn check_permissions(&mut self, action: Option<rcd_core::permissions::Action>, cx: &mut Context<Self>) {
         let rt = self.rt.clone();
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
@@ -269,7 +351,7 @@ impl Workspace {
                 delay = UPDATE_INTERVAL;
                 let found = match rt.spawn(rcd_core::update::check()).await {
                     Ok(Ok(found)) => found,
-                    _ => continue, // offline or rate-limited: try again later
+                    _ => continue,
                 };
                 let Some(release) = found else { continue };
                 let keep_going = this
@@ -320,7 +402,7 @@ impl Workspace {
     }
 
     // ---------------------------------------------------------------------------------------
-    // Host side: this machine, which others access by its ID
+    // Host side
 
     fn start_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let port = std::env::var("RCD_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(DEFAULT_PORT);
@@ -363,7 +445,6 @@ impl Workspace {
     fn on_host_event(&mut self, ev: HostEvent, window: &mut Window) {
         match ev {
             HostEvent::Incoming(req) => {
-                // A newer request replaces an unanswered one, which is refused.
                 if let Some(old) = self.incoming.replace(req) {
                     old.reject();
                 }
@@ -404,6 +485,11 @@ impl Workspace {
         });
     }
 
+    pub fn clear_host_log(&mut self, cx: &mut Context<Self>) {
+        self.host_log.clear();
+        cx.notify();
+    }
+
     pub fn decide_incoming(&mut self, accept: bool, cx: &mut Context<Self>) {
         if let Some(req) = self.incoming.take() {
             if accept {
@@ -424,7 +510,18 @@ impl Workspace {
     }
 
     // ---------------------------------------------------------------------------------------
-    // Controller side: accessing another machine
+    // Controller side
+
+    pub fn connect_to_id(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.id_field.update(cx, |f, cx| f.set_text(identity::format_id(id), cx));
+        self.start_connect(window, cx);
+    }
+
+    pub fn remove_recent_host(&mut self, id: &str, cx: &mut Context<Self>) {
+        recent_hosts::remove(id);
+        self.recent_hosts.retain(|h| h.id != id);
+        cx.notify();
+    }
 
     pub fn start_connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(self.connect, ConnectState::Connecting { .. } | ConnectState::Connected(_)) {
@@ -455,23 +552,24 @@ impl Workspace {
             cx.notify();
             return;
         };
-        let (status_tx, mut status_rx) = mpsc::unbounded_channel::<String>();
+        let (status_tx, mut status_rx) = mpsc::unbounded_channel::<(String, Option<String>)>();
         let target = id.clone();
         let connecting = self.rt.spawn(async move {
             controller::connect(&node, &target, |s| {
-                let _ = status_tx.send(match s {
-                    ConnectStatus::Searching => {
-                        format!("Procurando {} na rede local e na internet…", identity::format_id(&target))
-                    }
-                    ConnectStatus::Found { lan: true } => "Encontrado na rede local. Conectando…".into(),
-                    ConnectStatus::Found { lan: false } => "Encontrado pela internet. Abrindo caminho direto…".into(),
-                    ConnectStatus::Connecting(addr) => {
-                        format!("Caminho aberto ({}). Conectando com segurança…", PathKind::of(addr, false).label())
-                    }
-                    ConnectStatus::WaitingForApproval { code } => {
-                        format!("Aguardando a outra pessoa aceitar. Código de verificação: {code}. Ele deve ser o mesmo na tela dela.")
-                    }
-                });
+                let msg = match s {
+                    ConnectStatus::Searching => (
+                        format!("Procurando {} na rede local e na internet…", identity::format_id(&target)),
+                        None,
+                    ),
+                    ConnectStatus::Found { lan: true } => ("Encontrado na rede local. Conectando…".into(), None),
+                    ConnectStatus::Found { lan: false } => ("Encontrado pela internet. Abrindo caminho direto…".into(), None),
+                    ConnectStatus::Connecting(addr) => (
+                        format!("Caminho aberto ({}). Conectando com segurança…", PathKind::of(addr, false).label()),
+                        None,
+                    ),
+                    ConnectStatus::WaitingForApproval { code } => ("Aguardando a outra pessoa aceitar o pedido…".into(), Some(code)),
+                };
+                let _ = status_tx.send(msg);
             })
             .await
         });
@@ -481,10 +579,16 @@ impl Workspace {
                 let this = this.clone();
                 let mut cx = cx.clone();
                 async move {
-                    while let Some(status) = status_rx.recv().await {
+                    while let Some((status, code)) = status_rx.recv().await {
                         let _ = this.update(&mut cx, |this, cx| {
-                            if let ConnectState::Connecting { status: s, .. } = &mut this.connect {
+                            if let ConnectState::Connecting {
+                                status: s,
+                                verification_code,
+                                ..
+                            } = &mut this.connect
+                            {
                                 *s = status;
+                                *verification_code = code;
                                 cx.notify();
                             }
                         });
@@ -511,6 +615,7 @@ impl Workspace {
         });
         self.connect = ConnectState::Connecting {
             status: "Procurando…".into(),
+            verification_code: None,
             attempt,
             _task: task,
         };
@@ -549,7 +654,7 @@ impl Workspace {
         self.rt.spawn(agent_loop(Agent::new(config, &info), session.clone(), agent_rx, tx));
         self.pump(rx, window, cx);
 
-        let mut remote = Box::new(Remote {
+        let remote = Box::new(Remote {
             session,
             tree: Tree::new(info.root.clone(), info.os == "Windows"),
             info,
@@ -561,16 +666,14 @@ impl Workspace {
             terminal: None,
             closed: None,
         });
-        remote.thread.push(ThreadItem::Notice {
-            text: format!(
-                "Conectado a {} ({}). O Claude roda nesta máquina e trabalha em {} na máquina remota.",
-                remote.info.name, remote.info.os, remote.info.root
-            ),
-            error: false,
-        });
         let root = remote.info.root.clone();
         self.connect = ConnectState::Connected(remote);
+        self.recent_hosts = recent_hosts::load();
+        self.tree_filter.update(cx, |f, cx| f.set_text("", cx));
+        self.find.open = false;
+        self.find.matches.clear();
         self.load_dir(root, cx);
+        self.check_proxy_status(cx);
         self.composer.update(cx, |f, _| f.focus(window));
     }
 
@@ -578,8 +681,23 @@ impl Workspace {
         if let ConnectState::Connected(remote) = &self.connect {
             let _ = remote.agent.send(AgentCommand::Cancel);
         }
-        // Dropping the session (and the agent task's clone, when its loop ends) closes it.
+        self.find.open = false;
+        self.find.matches.clear();
+        self.selection.update(cx, |s, cx| s.clear(cx));
         self.connect = ConnectState::Idle { error: None };
+        cx.notify();
+    }
+
+    pub fn new_conversation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(remote) = self.remote_mut() else { return };
+        if remote.running {
+            let _ = remote.agent.send(AgentCommand::Cancel);
+            remote.running = false;
+        }
+        let _ = remote.agent.send(AgentCommand::Reset);
+        remote.thread.clear();
+        self.selection.update(cx, |s, cx| s.clear(cx));
+        self.composer.update(cx, |f, _| f.focus(window));
         cx.notify();
     }
 
@@ -597,7 +715,6 @@ impl Workspace {
         }
     }
 
-    /// Runs `op` on the host and hands the outcome to `done` on the UI thread.
     pub fn call_remote(&self, op: Op, cx: &mut Context<Self>, done: impl FnOnce(&mut Self, Outcome, &mut Context<Self>) + 'static) {
         let Some(remote) = self.remote() else { return };
         let session = remote.session.clone();
@@ -622,6 +739,32 @@ impl Workspace {
         .detach();
     }
 
+    fn composer_history(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if self.prompt_history.is_empty() {
+            return;
+        }
+        let len = self.prompt_history.len();
+        let next = match (self.prompt_history_ix, delta) {
+            (None, -1) => {
+                self.prompt_draft = self.composer.read(cx).text().to_string();
+                Some(len - 1)
+            }
+            (None, _) => return,
+            (Some(ix), -1) => Some(ix.saturating_sub(1)),
+            (Some(ix), 1) if ix + 1 < len => Some(ix + 1),
+            (Some(_), 1) => None,
+            (cur, _) => cur,
+        };
+        let text = match next {
+            Some(ix) => self.prompt_history[ix].clone(),
+            None => self.prompt_draft.clone(),
+        };
+        self.composer.update(cx, |f, cx| f.set_text(text, cx));
+        // Restore index after set_text emitted Changed.
+        self.prompt_history_ix = next;
+        cx.notify();
+    }
+
     pub fn send_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.composer.read(cx).text().trim().to_string();
         let (model, effort) = (MODELS[self.model_ix].to_string(), EFFORTS[self.effort_ix].to_string());
@@ -633,10 +776,18 @@ impl Workspace {
         remote.thread.scroll_to_end();
         remote.running = true;
         let _ = remote.agent.send(AgentCommand::Prompt {
-            text,
+            text: text.clone(),
             model,
             effort: Some(effort),
         });
+        if self.prompt_history.last().map(String::as_str) != Some(text.as_str()) {
+            self.prompt_history.push(text);
+            if self.prompt_history.len() > PROMPT_HISTORY_LIMIT {
+                self.prompt_history.remove(0);
+            }
+        }
+        self.prompt_history_ix = None;
+        self.prompt_draft.clear();
         self.composer.update(cx, |f, cx| f.set_text("", cx));
         self.composer.update(cx, |f, _| f.focus(window));
         cx.notify();
@@ -656,6 +807,53 @@ impl Workspace {
         let mut refresh_tree = false;
         let Some(remote) = self.remote_mut() else { return };
         match ev {
+            AgentEvent::ThinkingStarted => {
+                remote.thread.push(ThreadItem::Thinking {
+                    text: String::new(),
+                    finished: false,
+                    collapsed: false,
+                    started_at: Instant::now(),
+                    duration: None,
+                });
+            }
+            AgentEvent::ThinkingDelta(delta) => match remote.thread.last() {
+                Some(ThreadItem::Thinking { finished: false, .. }) => {
+                    let last = remote.thread.len() - 1;
+                    remote.thread.update(last, |item| {
+                        if let ThreadItem::Thinking { text, .. } = item {
+                            text.push_str(&delta);
+                        }
+                    });
+                }
+                _ => {
+                    remote.thread.push(ThreadItem::Thinking {
+                        text: delta,
+                        finished: false,
+                        collapsed: false,
+                        started_at: Instant::now(),
+                        duration: None,
+                    });
+                }
+            },
+            AgentEvent::ThinkingFinished => {
+                if let Some(ix) = remote
+                    .thread
+                    .rposition(|i| matches!(i, ThreadItem::Thinking { finished: false, .. }))
+                {
+                    remote.thread.update(ix, |item| {
+                        if let ThreadItem::Thinking {
+                            finished,
+                            started_at,
+                            duration,
+                            ..
+                        } = item
+                        {
+                            *finished = true;
+                            *duration = Some(started_at.elapsed());
+                        }
+                    });
+                }
+            }
             AgentEvent::TextDelta(text) => match remote.thread.last() {
                 Some(ThreadItem::Assistant(_)) => {
                     let last = remote.thread.len() - 1;
@@ -667,9 +865,7 @@ impl Workspace {
                 }
                 _ => remote.thread.push(ThreadItem::Assistant(text)),
             },
-            AgentEvent::Thinking => {}
             AgentEvent::ToolStarted { id, name, input } => {
-                // The proxy's own copies of compressed results live on this machine, not the host.
                 if name == "read" {
                     open = input["path"]
                         .as_str()
@@ -680,8 +876,9 @@ impl Workspace {
                     id,
                     name,
                     input,
-                    state: crate::thread::ToolState::Running,
+                    state: ToolState::Running,
                     output: String::new(),
+                    expanded: false,
                 });
             }
             AgentEvent::ToolFinished { id, ok, output } => {
@@ -696,11 +893,7 @@ impl Workspace {
                             ..
                         } = item
                         {
-                            *state = if ok {
-                                crate::thread::ToolState::Done
-                            } else {
-                                crate::thread::ToolState::Failed
-                            };
+                            *state = if ok { ToolState::Done } else { ToolState::Failed };
                             *out = output;
                             if ok && (name == "edit" || name == "write") {
                                 open = input["path"].as_str().map(String::from);
@@ -747,6 +940,10 @@ impl Workspace {
     }
 
     pub fn open_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.panels.editor {
+            self.panels.editor = true;
+            self.panels.editor_shown += 1;
+        }
         let Some(remote) = self.remote_mut() else { return };
         if remote.closed.is_some() {
             return;
@@ -772,9 +969,28 @@ impl Workspace {
         window.focus(&focus);
         cx.notify();
     }
+
+    // ---------------------------------------------------------------------------------------
+    // Resizable split panes
+
+    fn on_resize_move(&mut self, ev: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(drag) = &self.resize else { return };
+        let dx = f32::from(ev.position.x - drag.start_x);
+        let viewport_w = f32::from(window.viewport_size().width).max(400.);
+        match drag.target {
+            ResizeTarget::ThreadEditor => {
+                let tree_w = if self.panels.files { self.tree_width } else { 0. };
+                let avail = (viewport_w - tree_w).max(320.);
+                self.thread_ratio = (drag.start_value + dx / avail).clamp(0.25, 0.78);
+            }
+            ResizeTarget::EditorTree => {
+                self.tree_width = (drag.start_value - dx).clamp(f32::from(theme::TREE_MIN_WIDTH), f32::from(theme::TREE_MAX_WIDTH));
+            }
+        }
+        cx.notify();
+    }
 }
 
-/// The host's working directory: the user's home.
 fn directories_home() -> std::path::PathBuf {
     std::env::var_os("RCD_ROOT")
         .map(std::path::PathBuf::from)
@@ -782,7 +998,6 @@ fn directories_home() -> std::path::PathBuf {
         .unwrap_or_else(|| std::path::PathBuf::from("."))
 }
 
-/// Polls both futures to completion (GPUI's executor has no `join!`).
 async fn join<A: std::future::Future, B: std::future::Future>(a: A, b: B) -> (A::Output, B::Output) {
     use std::pin::pin;
     use std::task::Poll;
@@ -811,7 +1026,6 @@ async fn join<A: std::future::Future, B: std::future::Future>(a: A, b: B) -> (A:
     (ra.unwrap(), rb.unwrap())
 }
 
-/// Owns the agent on the Tokio side: one turn at a time, cancellable.
 async fn agent_loop(
     mut agent: Agent,
     session: RemoteSession,
@@ -819,34 +1033,48 @@ async fn agent_loop(
     updates: mpsc::UnboundedSender<Update>,
 ) {
     while let Some(command) = commands.recv().await {
-        let AgentCommand::Prompt { text, model, effort } = command else {
-            continue;
-        };
-        agent.set_model(model, effort);
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let forward = {
-            let updates = updates.clone();
-            tokio::spawn(async move {
-                while let Some(ev) = rx.recv().await {
-                    let _ = updates.send(Update::Agent(ev));
+        match command {
+            AgentCommand::Reset => {
+                agent.clear_history();
+                continue;
+            }
+            AgentCommand::Cancel => continue,
+            AgentCommand::Prompt { text, model, effort } => {
+                agent.set_model(model, effort);
+                let (tx, mut rx) = mpsc::unbounded_channel();
+                let forward = {
+                    let updates = updates.clone();
+                    tokio::spawn(async move {
+                        while let Some(ev) = rx.recv().await {
+                            let _ = updates.send(Update::Agent(ev));
+                        }
+                    })
+                };
+                let mut reset_after = false;
+                let error = tokio::select! {
+                    result = agent.run_turn(&text, &session, &tx) => result.err().map(|e| format!("{e:#}")),
+                    _ = async {
+                        loop {
+                            match commands.recv().await {
+                                Some(AgentCommand::Cancel) | None => break,
+                                Some(AgentCommand::Reset) => {
+                                    reset_after = true;
+                                    break;
+                                }
+                                Some(_) => {}
+                            }
+                        }
+                    } => Some("Interrompido.".to_string()),
+                };
+                if reset_after {
+                    agent.clear_history();
                 }
-            })
-        };
-        let error = tokio::select! {
-            result = agent.run_turn(&text, &session, &tx) => result.err().map(|e| format!("{e:#}")),
-            _ = async {
-                loop {
-                    match commands.recv().await {
-                        Some(AgentCommand::Cancel) | None => break,
-                        Some(_) => {}
-                    }
+                drop(tx);
+                let _ = forward.await;
+                if updates.send(Update::TurnDone(error)).is_err() {
+                    break;
                 }
-            } => Some("Interrompido.".to_string()),
-        };
-        drop(tx);
-        let _ = forward.await; // every event of the turn before TurnDone
-        if updates.send(Update::TurnDone(error)).is_err() {
-            break;
+            }
         }
     }
 }
@@ -866,18 +1094,17 @@ pub fn bar() -> gpui::Div {
         .text_size(theme::UI_TEXT)
 }
 
-/// A muted icon + label control, like Delta's "Merge" and "Share".
 pub fn header_button(id: &'static str, glyph: Icon, label: impl Into<SharedString>) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
         .flex()
         .items_center()
         .gap(px(5.))
-        .px(px(6.))
-        .h(px(22.))
-        .rounded(px(4.))
+        .px(px(7.))
+        .h(px(24.))
+        .rounded(px(5.))
         .text_color(color(theme::MUTED))
-        .hover(|s| s.bg(color(theme::HOVER)).text_color(color(theme::TEXT)))
+        .hover(|s| s.bg(color(theme::HOVER)).text_color(color(theme::TEXT_BRIGHT)))
         .active(|s| s.bg(color(theme::SELECTED)))
         .cursor_pointer()
         .child(icon(glyph, color(theme::MUTED)))
@@ -903,11 +1130,11 @@ pub fn button(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>, pr
                 .active(|s| s.opacity(0.75))
         })
         .when(!primary, |d| {
-            d.bg(color(theme::BAR))
+            d.bg(color(theme::ELEVATED))
                 .border_1()
-                .border_color(color(theme::BORDER))
+                .border_color(color(theme::BORDER_STRONG))
                 .text_color(color(theme::TEXT))
-                .hover(|s| s.bg(color(theme::HOVER)))
+                .hover(|s| s.bg(color(theme::HOVER_STRONG)).text_color(color(theme::TEXT_BRIGHT)))
                 .active(|s| s.bg(color(theme::SELECTED)))
         })
         .child(label.into())
@@ -919,10 +1146,11 @@ impl Render for Workspace {
         let body = if self.remote().is_some() {
             self.render_session(window, cx).into_any_element()
         } else {
-            // Nothing remote to show yet: no empty editor or file tree, just the home screen.
             self.render_home(window, cx).into_any_element()
         };
         let status_bar = self.render_status_bar(cx);
+        let resizing = self.resize.is_some();
+
         div()
             .relative()
             .flex()
@@ -931,10 +1159,41 @@ impl Render for Workspace {
             .key_context("Workspace")
             .on_action(cx.listener(|this, _: &ToggleEditor, _, cx| this.toggle_editor(cx)))
             .on_action(cx.listener(|this, _: &ToggleFiles, _, cx| this.toggle_files(cx)))
+            .on_action(cx.listener(|this, _: &OpenTerminal, window, cx| this.open_terminal(window, cx)))
+            .on_action(cx.listener(|this, _: &EditorFind, window, cx| this.open_find(window, cx)))
+            .on_action(cx.listener(|this, _: &EditorCloseFind, window, cx| {
+                if this.incoming.is_some() {
+                    this.decide_incoming(false, cx);
+                } else if this.find.open {
+                    this.close_find(window, cx);
+                } else if this.menu.is_some() {
+                    this.close_menu(window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &EditorCloseTab, _, cx| this.close_active_tab(cx)))
+            .when(resizing, |d| {
+                d.cursor(CursorStyle::ResizeLeftRight)
+                    .on_mouse_move(cx.listener(Self::on_resize_move))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.resize = None;
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_up_out(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.resize = None;
+                            cx.notify();
+                        }),
+                    )
+            })
             .bg(color(theme::BG))
             .text_color(color(theme::TEXT))
             .font_family(theme::ui_font())
             .text_size(theme::UI_TEXT)
+            .child(self.selection.clone())
             .child(title_bar)
             .child(body)
             .child(status_bar)
@@ -943,29 +1202,89 @@ impl Render for Workspace {
 }
 
 impl Workspace {
-    /// A session: the conversation, then the remote files (editor and tree) when shown.
+    fn render_resize_handle(&self, id: &'static str, target: ResizeTarget, cx: &mut Context<Self>) -> impl IntoElement {
+        let active = self.resize.as_ref().is_some_and(|r| r.target == target);
+        div()
+            .id(id)
+            .w(px(5.))
+            .h_full()
+            .flex()
+            .flex_none()
+            .justify_center()
+            .cursor(CursorStyle::ResizeLeftRight)
+            .group("split")
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                    let start_value = match target {
+                        ResizeTarget::ThreadEditor => this.thread_ratio,
+                        ResizeTarget::EditorTree => this.tree_width,
+                    };
+                    this.resize = Some(ResizeDrag {
+                        target,
+                        start_x: ev.position.x,
+                        start_value,
+                    });
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .w(px(if active { 2. } else { 1. }))
+                    .h_full()
+                    .bg(color(if active { theme::ACCENT } else { theme::BORDER }))
+                    .group_hover("split", |s| s.w(px(2.)).bg(color(theme::ACCENT))),
+            )
+    }
+
+    /// A session: resizable thread, editor, and file tree panes.
     fn render_session(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let divider = || div().w(px(1.)).h_full().flex_none().bg(color(theme::BORDER));
         let (show_editor, show_files) = (self.panels.editor, self.panels.files);
+        let viewport_w = f32::from(window.viewport_size().width).max(600.);
+        let tree_w = if show_files { self.tree_width } else { 0. };
+        let main_w = (viewport_w - tree_w).max(320.);
+        let thread_w = if show_editor {
+            Some(px((main_w * self.thread_ratio).clamp(280., (main_w - 260.).max(280.))))
+        } else {
+            None
+        };
+
+        let thread_pane = div()
+            .flex()
+            .h_full()
+            .min_w_0()
+            .map(|d| match thread_w {
+                Some(w) => d.flex_none().w(w),
+                None => d.flex_1(),
+            })
+            .child(self.render_thread_pane(window, cx));
+
+        let tree_width = px(self.tree_width);
         div()
             .flex()
             .flex_1()
             .min_h_0()
-            .child(self.render_thread_pane(window, cx))
+            .child(thread_pane)
             .when(show_editor, |d| {
                 let editor = div().flex().flex_1().min_w_0().h_full().child(self.render_editor_pane(window, cx));
-                d.child(divider())
+                d.child(self.render_resize_handle("split-thread-editor", ResizeTarget::ThreadEditor, cx))
                     .child(enter(editor, ("editor-pane", self.panels.editor_shown), 0.))
             })
             .when(show_files, |d| {
-                // Slides in from the right edge: the pane keeps its width while its frame grows.
-                let tree = div().flex().flex_none().h_full().overflow_hidden().child(self.render_tree_pane(cx));
+                let tree = div()
+                    .flex()
+                    .flex_none()
+                    .h_full()
+                    .overflow_hidden()
+                    .child(self.render_tree_pane(tree_width, window, cx));
                 let tree = tree.with_animation(
                     ("files-pane", self.panels.files_shown),
                     Animation::new(ENTER).with_easing(gpui::ease_out_quint()),
-                    |d, t| d.w(theme::TREE_WIDTH * t),
+                    move |d, t| d.w(tree_width * t),
                 );
-                d.child(divider()).child(tree)
+                d.child(self.render_resize_handle("split-editor-tree", ResizeTarget::EditorTree, cx))
+                    .child(tree)
             })
     }
 
@@ -978,19 +1297,19 @@ impl Workspace {
             .flex()
             .items_center()
             .justify_center()
-            .bg(gpui::hsla(0., 0., 0., 0.55))
+            .bg(gpui::hsla(0., 0., 0., 0.6))
             .occlude()
             .child(enter(
                 div()
-                    .w(px(460.))
+                    .w(px(468.))
                     .flex()
                     .flex_col()
                     .gap(px(14.))
                     .p(px(22.))
-                    .rounded(px(10.))
+                    .rounded(px(12.))
                     .bg(color(theme::ELEVATED))
                     .border_1()
-                    .border_color(color(theme::BORDER))
+                    .border_color(color(theme::BORDER_STRONG))
                     .shadow_lg()
                     .child(
                         div()
@@ -998,7 +1317,13 @@ impl Workspace {
                             .items_center()
                             .gap(px(8.))
                             .child(icon(Icon::Shield, color(theme::YELLOW)).size(px(18.)))
-                            .child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).text_color(color(theme::TEXT_BRIGHT)).child("Pedido de acesso remoto")),
+                            .child(
+                                div()
+                                    .text_size(px(16.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(color(theme::TEXT_BRIGHT))
+                                    .child("Pedido de acesso remoto"),
+                            ),
                     )
                     .child(div().text_size(px(14.)).text_color(color(theme::TEXT)).child(format!(
                         "{} ({}, {}) quer acessar este computador.",
@@ -1012,24 +1337,26 @@ impl Workspace {
                             .items_center()
                             .justify_between()
                             .gap(px(12.))
-                            .px(px(12.))
-                            .py(px(10.))
+                            .px(px(14.))
+                            .py(px(12.))
                             .rounded(px(8.))
                             .bg(color(theme::BG))
                             .border_1()
-                            .border_color(color(theme::BORDER))
+                            .border_color(color(theme::ACCENT))
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .text_size(px(12.))
                                     .line_height(px(17.))
                                     .text_color(color(theme::MUTED))
-                                    .child("Código de verificação. Só aceite se for o mesmo que aparece na tela da outra pessoa."),
+                                    .child("Código de verificação. Só aceite se for o mesmo exibido na tela da outra pessoa."),
                             )
                             .child(
                                 div()
                                     .flex_none()
                                     .font_family(theme::code_family())
-                                    .text_size(px(20.))
+                                    .text_size(px(22.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(color(theme::TEXT_BRIGHT))
                                     .child(req.code.clone()),
@@ -1046,8 +1373,8 @@ impl Workspace {
                             .justify_end()
                             .gap(px(8.))
                             .pt(px(4.))
-                            .child(button("reject", "Recusar", false).on_click(cx.listener(|this, _, _, cx| this.decide_incoming(false, cx))))
-                            .child(button("accept", "Aceitar", true).on_click(cx.listener(|this, _, _, cx| this.decide_incoming(true, cx)))),
+                            .child(button("reject", "Recusar (Esc)", false).on_click(cx.listener(|this, _, _, cx| this.decide_incoming(false, cx))))
+                            .child(button("accept", "Aceitar acesso", true).on_click(cx.listener(|this, _, _, cx| this.decide_incoming(true, cx)))),
                     ),
                 ("approval", req.peer.port() as usize),
                 10.,

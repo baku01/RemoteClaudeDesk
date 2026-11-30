@@ -9,7 +9,9 @@ mod editor;
 mod highlight;
 mod home;
 mod icons;
+mod markdown;
 mod menus;
+mod selectable_text;
 mod terminal_view;
 mod text_field;
 mod theme;
@@ -18,14 +20,16 @@ mod tree;
 mod ui;
 mod workspace;
 
-use gpui::{actions, point, prelude::*, px, size, App, Application, Bounds, KeyBinding, TitlebarOptions, WindowBounds, WindowOptions};
+use gpui::{
+    actions, point, prelude::*, px, size, App, Application, Bounds, KeyBinding, Menu, MenuItem, SystemMenuType, TitlebarOptions,
+    WindowBounds, WindowOptions,
+};
 
-use crate::workspace::Workspace;
+use crate::workspace::{OpenTerminal, Workspace};
 
 actions!(remote_claude_desk, [Quit]);
 
 fn main() {
-    // Host, sessions and the agent run on Tokio; the window talks to them over channels.
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .worker_threads(4)
@@ -36,19 +40,54 @@ fn main() {
     Application::new().with_assets(icons::Assets).run(move |cx: &mut App| {
         theme::init_fonts(&cx.text_system().all_font_names());
         text_field::bind_keys(cx);
+        selectable_text::bind_keys(cx);
+        editor::bind_keys(cx);
+
         cx.bind_keys([KeyBinding::new("cmd-q", Quit, None), KeyBinding::new("alt-f4", Quit, None)]);
-        // Pane toggles (shown in their tooltips via `ui::shortcut`). Off macOS they take Shift as
-        // well, so Ctrl+B and Ctrl+E still reach the remote terminal.
-        let (editor, files) = if cfg!(target_os = "macos") {
-            ("cmd-e", "cmd-b")
+        let (editor_key, files_key, term_key) = if cfg!(target_os = "macos") {
+            ("cmd-e", "cmd-b", "cmd-j")
         } else {
-            ("ctrl-shift-e", "ctrl-shift-b")
+            ("ctrl-shift-e", "ctrl-shift-b", "ctrl-shift-j")
         };
         cx.bind_keys([
-            KeyBinding::new(editor, menus::ToggleEditor, Some("Workspace")),
-            KeyBinding::new(files, menus::ToggleFiles, Some("Workspace")),
+            KeyBinding::new(editor_key, menus::ToggleEditor, Some("Workspace")),
+            KeyBinding::new(files_key, menus::ToggleFiles, Some("Workspace")),
+            KeyBinding::new(term_key, OpenTerminal, Some("Workspace")),
         ]);
         cx.on_action(|_: &Quit, cx| cx.quit());
+        cx.set_menus(vec![
+            Menu {
+                name: "RemoteClaudeDesk".into(),
+                items: vec![
+                    MenuItem::os_submenu("Serviços", SystemMenuType::Services),
+                    MenuItem::separator(),
+                    MenuItem::action("Sair do RemoteClaudeDesk", Quit),
+                ],
+            },
+            Menu {
+                name: "Editar".into(),
+                items: vec![
+                    MenuItem::action("Desfazer", text_field::Undo),
+                    MenuItem::action("Refazer", text_field::Redo),
+                    MenuItem::separator(),
+                    MenuItem::action("Recortar", text_field::Cut),
+                    MenuItem::action("Copiar", text_field::Copy),
+                    MenuItem::action("Colar", text_field::Paste),
+                    MenuItem::action("Selecionar Tudo", text_field::SelectAll),
+                ],
+            },
+            Menu {
+                name: "Visualizar".into(),
+                items: vec![
+                    MenuItem::action("Alternar Editor", menus::ToggleEditor),
+                    MenuItem::action("Alternar Arquivos", menus::ToggleFiles),
+                    MenuItem::action("Abrir Terminal Remoto", OpenTerminal),
+                    MenuItem::separator(),
+                    MenuItem::action("Buscar no Arquivo", editor::EditorFind),
+                ],
+            },
+        ]);
+
         cx.on_window_closed(|cx| {
             if cx.windows().is_empty() {
                 cx.quit();
@@ -63,8 +102,7 @@ fn main() {
                 titlebar: Some(TitlebarOptions {
                     title: Some("RemoteClaudeDesk".into()),
                     appears_transparent: true,
-                    // Centered in the title bar (theme::TITLE_BAR_HEIGHT).
-                    traffic_light_position: Some(point(px(14.), px(11.))),
+                    traffic_light_position: Some(point(px(14.), px(12.))),
                 }),
                 window_min_size: Some(size(px(900.), px(560.))),
                 ..Default::default()

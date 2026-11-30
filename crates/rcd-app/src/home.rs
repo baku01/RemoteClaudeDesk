@@ -1,5 +1,6 @@
-//! The home screen, shown while not connected: this computer's ID (what the other person
-//! types), the form to reach another computer by its ID, and what others did here.
+//! The home screen, shown while not connected: a clear 2-column dashboard separating
+//! "Receber acesso (Este computador)" from "Acessar outro computador", with selectable ID,
+//! recent computers, live verification code card, proxy readiness, and bounded activity log.
 
 use std::time::Duration;
 
@@ -8,15 +9,15 @@ use rcd_core::host::ActivityState;
 use rcd_core::identity;
 
 use crate::icons::{icon, Icon};
+use crate::selectable_text::{selection_key, SelectableText};
 use crate::theme::{self, color};
-use crate::ui::{spinner, tooltip};
-use crate::workspace::{button, header_button, ConnectState, Workspace};
+use crate::ui::{icon_button, spinner, tooltip};
+use crate::workspace::{button, header_button, ConnectState, Workspace, EFFORTS, MODELS};
 
 impl Workspace {
     pub fn copy_id(&mut self, cx: &mut Context<Self>) {
         cx.write_to_clipboard(ClipboardItem::new_string(self.my_id.clone()));
         self.id_copied = true;
-        // The button says "Copiado" for a moment, then goes back.
         self._id_copied_reset = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_millis(1600)).await;
             let _ = this.update(cx, |this, cx| {
@@ -28,20 +29,140 @@ impl Workspace {
     }
 
     pub fn render_home(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let narrow = window.viewport_size().width < px(860.);
         div().id("home").flex_1().min_h_0().overflow_y_scroll().child(
-            div().flex().justify_center().px(px(24.)).py(px(40.)).child(
+            div().flex().justify_center().px(px(28.)).py(px(28.)).child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(16.))
+                    .gap(px(18.))
                     .w_full()
-                    .max_w(px(560.))
+                    .max_w(px(1020.))
+                    .child(self.render_home_header())
+                    .when_some(self.hosting.clone(), |d, who| d.child(self.render_hosting_banner(who, cx)))
                     .when(!self.permission_issues.is_empty(), |d| d.child(self.render_permissions(cx)))
-                    .child(self.render_this_computer(cx))
-                    .child(self.render_connect_form(window, cx))
-                    .when(!self.host_log.is_empty(), |d| d.child(self.render_activity())),
+                    .child(
+                        div()
+                            .flex()
+                            .when(narrow, |d| d.flex_col())
+                            .gap(px(18.))
+                            .items_start()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(16.))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .when(narrow, |d| d.w_full())
+                                    .child(self.render_this_computer(cx))
+                                    .when(!self.host_log.is_empty(), |d| d.child(self.render_activity(cx))),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(16.))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .when(narrow, |d| d.w_full())
+                                    .child(self.render_connect_form(window, cx))
+                                    .when(!self.recent_hosts.is_empty(), |d| d.child(self.render_recent_hosts(cx)))
+                                    .child(self.render_proxy_card(cx)),
+                            ),
+                    ),
             ),
         )
+    }
+
+    fn render_home_header(&self) -> impl IntoElement {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(14.))
+            .pb(px(4.))
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .size(px(42.))
+                    .rounded(px(10.))
+                    .bg(color(0x16181d))
+                    .border_1()
+                    .border_color(color(theme::BORDER_STRONG))
+                    .child(icon(Icon::Logo, color(theme::TEXT_BRIGHT)).size(px(24.))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .text_size(px(18.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(color(theme::TEXT_BRIGHT))
+                            .child("RemoteClaudeDesk"),
+                    )
+                    .child(
+                        div()
+                            .text_size(theme::UI_TEXT)
+                            .text_color(color(theme::MUTED))
+                            .child("Acesso remoto direto por ID para o Claude Code trabalhar em outro computador."),
+                    ),
+            )
+    }
+
+    fn render_hosting_banner(&self, who: String, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .px(px(16.))
+            .py(px(12.))
+            .rounded(px(10.))
+            .bg(color(theme::WARNING_BG))
+            .border_1()
+            .border_color(color(theme::YELLOW))
+            .child(icon(Icon::Shield, color(theme::YELLOW)).size(px(18.)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(color(theme::TEXT_BRIGHT))
+                            .child(format!("{who} está acessando este computador")),
+                    )
+                    .child(
+                        div()
+                            .text_size(theme::UI_SMALL)
+                            .text_color(color(theme::MUTED))
+                            .child("Todas as ações aparecem ao vivo no registro de atividade abaixo."),
+                    ),
+            )
+            .child(
+                div()
+                    .id("banner-end-hosting")
+                    .flex()
+                    .items_center()
+                    .px(px(12.))
+                    .h(px(30.))
+                    .rounded(px(6.))
+                    .bg(color(theme::RED))
+                    .text_color(color(0x1b1d22))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .cursor_pointer()
+                    .hover(|s| s.opacity(0.9))
+                    .child("Encerrar acesso")
+                    .on_click(cx.listener(|this, _, _, cx| this.end_hosting(cx))),
+            )
     }
 
     /// What the system still has to allow, each with the button that fixes it.
@@ -93,74 +214,96 @@ impl Workspace {
 
     fn render_this_computer(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let copied = self.id_copied;
+        let formatted_id = identity::format_id(&self.my_id);
+        let id_sel_key = selection_key(("home-id", &self.my_id));
         card()
-            .child(section_title("Este computador"))
-            .child(hint("Passe este ID para quem vai acessar este computador."))
             .child(
                 div()
                     .flex()
                     .items_center()
+                    .justify_between()
+                    .child(section_title("Receber acesso"))
+                    .child(
+                        div()
+                            .px(px(7.))
+                            .py(px(2.))
+                            .rounded(px(4.))
+                            .bg(color(theme::BG))
+                            .border_1()
+                            .border_color(color(theme::BORDER))
+                            .text_size(px(11.))
+                            .text_color(color(theme::MUTED))
+                            .child(identity::machine_name()),
+                    ),
+            )
+            .child(hint("Passe este ID para quem vai acessar este computador:"))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
                     .gap(px(12.))
-                    .pt(px(2.))
+                    .px(px(14.))
+                    .py(px(12.))
+                    .rounded(px(8.))
+                    .bg(color(theme::BG))
+                    .border_1()
+                    .border_color(color(theme::BORDER))
                     .child(
                         div()
                             .font_family(theme::code_family())
-                            .text_size(px(32.))
+                            .text_size(px(28.))
+                            .line_height(px(34.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(color(theme::TEXT_BRIGHT))
-                            .child(identity::format_id(&self.my_id)),
+                            .child(SelectableText::new(id_sel_key, formatted_id, self.selection.clone()).nowrap()),
                     )
                     .child(
-                        header_button(
-                            "copy-id",
-                            if copied { Icon::Check } else { Icon::Copy },
-                            if copied { "Copiado" } else { "Copiar" },
-                        )
-                        .when(copied, |d| d.text_color(color(theme::GREEN)))
-                        .tooltip(tooltip("Copiar o ID"))
-                        .on_click(cx.listener(|this, _, _, cx| this.copy_id(cx))),
+                        button("copy-id", if copied { "Copiado ✓" } else { "Copiar ID" }, false)
+                            .when(copied, |d| d.border_color(color(theme::GREEN)).text_color(color(theme::GREEN)))
+                            .tooltip(tooltip("Copiar o ID para a área de transferência"))
+                            .on_click(cx.listener(|this, _, _, cx| this.copy_id(cx))),
                     ),
             )
-            .child(match &self.hosting {
-                Some(who) => div()
-                    .flex()
-                    .items_center()
-                    .gap(px(10.))
-                    .child(dot(theme::YELLOW))
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_color(color(theme::TEXT))
-                            .child(format!("{who} está acessando este computador")),
-                    )
-                    .child(button("end-hosting", "Encerrar acesso", false).on_click(cx.listener(|this, _, _, cx| this.end_hosting(cx))))
-                    .into_any_element(),
-                None => div()
+            .child(
+                div()
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .child(dot(theme::GREEN))
+                    .child(dot(if self.host_error.is_some() {
+                        theme::RED
+                    } else if self.hosting.is_some() {
+                        theme::YELLOW
+                    } else {
+                        theme::GREEN
+                    }))
                     .child(
                         div()
+                            .text_size(theme::UI_SMALL)
                             .text_color(color(theme::MUTED))
-                            .child("Pronto. Cada pedido de acesso precisa da sua aprovação."),
-                    )
-                    .into_any_element(),
-            })
+                            .child(if self.hosting.is_some() {
+                                "Sessão remota ativa neste computador."
+                            } else {
+                                "Pronto para receber conexões. Toda solicitação exige sua aprovação."
+                            }),
+                    ),
+            )
             .when_some(self.host_error.as_ref(), |d, e| d.child(error_line(e.clone())))
     }
 
     fn render_connect_form(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (status, error, connecting) = match &self.connect {
-            ConnectState::Connecting { status, .. } => (Some(status.clone()), None, true),
-            ConnectState::Idle { error } => (None, error.clone(), false),
-            ConnectState::Connected(_) => (None, None, false),
+        let (status, code, error, connecting) = match &self.connect {
+            ConnectState::Connecting {
+                status, verification_code, ..
+            } => (Some(status.clone()), verification_code.clone(), None, true),
+            ConnectState::Idle { error } => (None, None, error.clone(), false),
+            ConnectState::Connected(_) => (None, None, None, false),
         };
         let focused = self.id_field.focus_handle(cx).is_focused(window);
         card()
             .child(section_title("Acessar outro computador"))
             .child(hint(
-                "Digite o ID que aparece no outro computador. A pessoa de lá precisa aceitar o pedido.",
+                "Digite o ID de 9 dígitos exibido no outro computador. A pessoa de lá precisará aprovar.",
             ))
             .child(
                 div()
@@ -174,7 +317,7 @@ impl Workspace {
                             .items_center()
                             .flex_1()
                             .min_w_0()
-                            .h(px(36.))
+                            .h(px(38.))
                             .px(px(12.))
                             .rounded(px(6.))
                             .bg(color(theme::BG))
@@ -182,16 +325,17 @@ impl Workspace {
                             .border_color(color(if focused { theme::FOCUS_BORDER } else { theme::BORDER }))
                             .cursor_text()
                             .text_size(px(15.))
+                            .line_height(px(22.))
                             .on_click(cx.listener(|this, _, window, cx| this.id_field.update(cx, |f, _| f.focus(window))))
                             .child(self.id_field.clone()),
                     )
                     .child(if connecting {
                         button("cancel-connect", "Cancelar", false)
-                            .h(px(36.))
+                            .h(px(38.))
                             .on_click(cx.listener(|this, _, _, cx| this.cancel_connect(cx)))
                     } else {
                         button("connect", "Conectar", true)
-                            .h(px(36.))
+                            .h(px(38.))
                             .on_click(cx.listener(|this, _, window, cx| this.start_connect(window, cx)))
                     }),
             )
@@ -201,43 +345,254 @@ impl Workspace {
                         .flex()
                         .items_center()
                         .gap(px(8.))
-                        .text_color(color(theme::MUTED))
+                        .text_size(theme::UI_SMALL)
+                        .text_color(color(theme::TEXT))
                         .child(spinner("connecting", px(13.), theme::ACCENT))
-                        .child(s),
+                        .child(div().flex_1().min_w_0().child(s)),
+                )
+            })
+            .when_some(code, |d, verify| {
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.))
+                        .px(px(12.))
+                        .py(px(10.))
+                        .rounded(px(8.))
+                        .bg(color(theme::BG))
+                        .border_1()
+                        .border_color(color(theme::ACCENT))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(12.))
+                                .line_height(px(17.))
+                                .text_color(color(theme::MUTED))
+                                .child("Código de verificação — confirme que é idêntico na tela do outro computador:"),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .font_family(theme::code_family())
+                                .text_size(px(20.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(color(theme::TEXT_BRIGHT))
+                                .child(verify),
+                        ),
                 )
             })
             .when_some(error, |d, e| d.child(error_line(e)))
-            .child(div().pt(px(2.)).text_size(px(12.)).text_color(color(theme::DIM)).child(format!(
-                "O Claude roda neste computador, pelo proxy local ({}), e trabalha no computador remoto.",
-                self.proxy_url
-            )))
     }
 
-    fn render_activity(&self) -> impl IntoElement {
+    fn render_recent_hosts(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let connecting = matches!(self.connect, ConnectState::Connecting { .. });
         card()
-            .child(section_title("Atividade neste computador"))
-            .children(self.host_log.iter().rev().take(200).map(|a| {
-                let (mark, c) = match a.state {
-                    ActivityState::Running => ("…", theme::ACCENT),
-                    ActivityState::Done => ("✓", theme::GREEN),
-                    ActivityState::Failed => ("✕", theme::RED),
-                    ActivityState::Info => ("•", theme::DIM),
-                };
+            .child(
                 div()
                     .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(icon(Icon::Clock, color(theme::MUTED)).size(px(14.)))
+                    .child(section_title("Computadores recentes")),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .children(self.recent_hosts.iter().enumerate().map(|(i, host)| {
+                        let id_connect = host.id.clone();
+                        let id_remove = host.id.clone();
+                        div()
+                            .id(("recent-host", i))
+                            .flex()
+                            .items_center()
+                            .gap(px(10.))
+                            .px(px(10.))
+                            .py(px(8.))
+                            .rounded(px(7.))
+                            .bg(color(theme::BG))
+                            .border_1()
+                            .border_color(color(theme::BORDER))
+                            .when(!connecting, |d| {
+                                d.cursor_pointer()
+                                    .hover(|s| s.bg(color(theme::HOVER)).border_color(color(theme::BORDER_STRONG)))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.connect_to_id(&id_connect, window, cx);
+                                    }))
+                            })
+                            .child(icon(Icon::Monitor, color(theme::ACCENT)).size(px(15.)))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(1.))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(color(theme::TEXT_BRIGHT))
+                                                    .child(host.name.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_none()
+                                                    .text_size(px(11.))
+                                                    .text_color(color(theme::DIM))
+                                                    .child(host.os.clone()),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(theme::code_family())
+                                            .text_size(px(12.))
+                                            .text_color(color(theme::MUTED))
+                                            .child(identity::format_id(&host.id)),
+                                    ),
+                            )
+                            .child(
+                                icon_button(("remove-recent", i), Icon::Close, false)
+                                    .tooltip(tooltip("Remover dos recentes"))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.remove_recent_host(&id_remove, cx);
+                                    })),
+                            )
+                    })),
+            )
+    }
+
+    fn render_proxy_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let (dot_color, status_text) = match self.proxy_online {
+            Some(true) => (theme::GREEN, "Proxy do Claude Code online"),
+            Some(false) => (theme::RED, "Proxy do Claude Code indisponível"),
+            None => (theme::YELLOW, "Verificando proxy local…"),
+        };
+        card()
+            .gap(px(8.))
+            .py(px(14.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
                     .gap(px(8.))
-                    .text_size(px(12.))
-                    .child(div().w(px(12.)).flex_none().text_color(color(c)).child(mark))
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .font_family(theme::code_family())
-                            .text_color(color(theme::TEXT))
-                            .child(a.text.clone()),
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(dot(dot_color))
+                            .child(
+                                div()
+                                    .text_size(theme::UI_TEXT)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(color(theme::TEXT_BRIGHT))
+                                    .child(status_text),
+                            ),
                     )
-            }))
+                    .child(
+                        icon_button("recheck-proxy", Icon::Refresh, false)
+                            .tooltip(tooltip("Testar conexão com o proxy novamente"))
+                            .on_click(cx.listener(|this, _, _, cx| this.check_proxy_status(cx))),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(10.))
+                    .text_size(px(12.))
+                    .text_color(color(theme::MUTED))
+                    .child(div().font_family(theme::code_family()).child(self.proxy_url.clone()))
+                    .child("·")
+                    .child(format!("{} ({})", MODELS[self.model_ix], EFFORTS[self.effort_ix])),
+            )
+            .when(self.proxy_online == Some(false), |d| {
+                d.child(
+                    div()
+                        .text_size(px(12.))
+                        .line_height(px(17.))
+                        .text_color(color(theme::DIM))
+                        .child("Para controlar outro computador, inicie o proxy local (PluginClaudeCodeHarness, `npm start`). Para apenas receber acesso, o proxy não é necessário."),
+                )
+            })
+    }
+
+    fn render_activity(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let count = self.host_log.len();
+        card()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(section_title("Atividade neste computador"))
+                            .child(
+                                div()
+                                    .px(px(6.))
+                                    .py(px(1.))
+                                    .rounded(px(4.))
+                                    .bg(color(theme::BG))
+                                    .text_size(px(11.))
+                                    .text_color(color(theme::MUTED))
+                                    .child(count.to_string()),
+                            ),
+                    )
+                    .child(
+                        icon_button("clear-activity", Icon::Trash, false)
+                            .tooltip(tooltip("Limpar registro de atividade"))
+                            .on_click(cx.listener(|this, _, _, cx| this.clear_host_log(cx))),
+                    ),
+            )
+            .child(
+                div()
+                    .id("activity-scroll")
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .max_h(px(260.))
+                    .overflow_y_scroll()
+                    .children(self.host_log.iter().rev().take(200).map(|a| {
+                        let (mark, c) = match a.state {
+                            ActivityState::Running => ("…", theme::ACCENT),
+                            ActivityState::Done => ("✓", theme::GREEN),
+                            ActivityState::Failed => ("✕", theme::RED),
+                            ActivityState::Info => ("•", theme::DIM),
+                        };
+                        div()
+                            .flex()
+                            .gap(px(8.))
+                            .text_size(px(12.))
+                            .line_height(px(18.))
+                            .child(div().w(px(12.)).flex_none().text_color(color(c)).child(mark))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family(theme::code_family())
+                                    .text_color(color(theme::TEXT))
+                                    .child(a.text.clone()),
+                            )
+                    })),
+            )
     }
 }
 
@@ -246,7 +601,7 @@ fn card() -> gpui::Div {
         .flex()
         .flex_col()
         .gap(px(10.))
-        .p(px(20.))
+        .p(px(18.))
         .rounded(px(10.))
         .bg(color(theme::BAR))
         .border_1()
@@ -262,7 +617,11 @@ fn section_title(text: &'static str) -> impl IntoElement {
 }
 
 fn hint(text: &'static str) -> impl IntoElement {
-    div().text_size(px(13.)).text_color(color(theme::MUTED)).child(text)
+    div()
+        .text_size(theme::UI_SMALL)
+        .line_height(px(18.))
+        .text_color(color(theme::MUTED))
+        .child(text)
 }
 
 /// An error under the control it belongs to, wrapping instead of running off the card.
@@ -274,9 +633,11 @@ fn error_line(text: String) -> AnyElement {
         .p(px(10.))
         .rounded(px(6.))
         .bg(color(theme::REMOVED_BG))
-        .text_size(px(13.))
+        .border_1()
+        .border_color(color(theme::RED))
+        .text_size(theme::UI_TEXT)
         .line_height(px(19.))
-        .text_color(color(theme::TEXT))
+        .text_color(color(theme::TEXT_BRIGHT))
         .child(div().pt(px(2.)).child(icon(Icon::Close, color(theme::RED)).size(px(13.))))
         .child(div().flex_1().min_w_0().child(text))
         .into_any_element()

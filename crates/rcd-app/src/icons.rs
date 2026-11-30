@@ -7,6 +7,7 @@ use gpui::{prelude::*, px, svg, AssetSource, Hsla, Pixels, SharedString, Svg};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Icon {
+    Logo,
     Folder,
     FolderOpen,
     File,
@@ -21,6 +22,7 @@ pub enum Icon {
     Refresh,
     ChevronRight,
     ChevronDown,
+    ChevronUp,
     Sidebar,
     Shield,
     Search,
@@ -29,7 +31,13 @@ pub enum Icon {
     Spinner,
     Code,
     ArrowUp,
+    ArrowDown,
     Copy,
+    Trash,
+    Plus,
+    Wrap,
+    CollapseAll,
+    Clock,
 }
 
 const HEAD: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="black" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round">"#;
@@ -37,6 +45,7 @@ const HEAD: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16
 impl Icon {
     fn name(self) -> &'static str {
         match self {
+            Icon::Logo => "logo",
             Icon::Folder => "folder",
             Icon::FolderOpen => "folder-open",
             Icon::File => "file",
@@ -51,6 +60,7 @@ impl Icon {
             Icon::Refresh => "refresh",
             Icon::ChevronRight => "chevron-right",
             Icon::ChevronDown => "chevron-down",
+            Icon::ChevronUp => "chevron-up",
             Icon::Sidebar => "sidebar",
             Icon::Shield => "shield",
             Icon::Search => "search",
@@ -59,12 +69,22 @@ impl Icon {
             Icon::Spinner => "spinner",
             Icon::Code => "code",
             Icon::ArrowUp => "arrow-up",
+            Icon::ArrowDown => "arrow-down",
             Icon::Copy => "copy",
+            Icon::Trash => "trash",
+            Icon::Plus => "plus",
+            Icon::Wrap => "wrap",
+            Icon::CollapseAll => "collapse-all",
+            Icon::Clock => "clock",
         }
     }
 
     fn body(self) -> &'static str {
         match self {
+            // Precision nested remote-portal monogram: two linked frames bridged through a central node.
+            Icon::Logo => {
+                r#"<path d="M2.2 10.6V3.4c0-.7.5-1.2 1.2-1.2h7.2" stroke-width="1.4"/><path d="M4.6 8.4V5.2c0-.3.3-.6.6-.6h3.2" stroke-width="1.3"/><path d="M13.8 5.4v7.2c0 .7-.5 1.2-1.2 1.2H5.4" stroke-width="1.4"/><path d="M11.4 7.6v3.2c0 .3-.3.6-.6.6H7.6" stroke-width="1.3"/><path d="M4.6 11.4L11.4 4.6" stroke-width="1.45"/><circle cx="8" cy="8" r="1.1" fill="black" stroke="none"/>"#
+            }
             Icon::Folder => {
                 r#"<path d="M1.8 4.2c0-.6.5-1.1 1.1-1.1h3l1.4 1.5h5.8c.6 0 1.1.5 1.1 1.1v6.4c0 .6-.5 1.1-1.1 1.1H2.9c-.6 0-1.1-.5-1.1-1.1z"/>"#
             }
@@ -87,6 +107,7 @@ impl Icon {
             Icon::Refresh => r#"<path d="M13.2 7.8a5.2 5.2 0 1 1-1.5-3.7M13.2 2.6v2.8h-2.8"/>"#,
             Icon::ChevronRight => r#"<path d="M6.2 3.8L10.4 8l-4.2 4.2"/>"#,
             Icon::ChevronDown => r#"<path d="M3.8 6.2L8 10.4l4.2-4.2"/>"#,
+            Icon::ChevronUp => r#"<path d="M3.8 9.8L8 5.6l4.2 4.2"/>"#,
             Icon::Sidebar => r#"<rect x="1.8" y="2.4" width="12.4" height="11.2" rx="1.4"/><path d="M6 2.4v11.2"/>"#,
             Icon::Shield => r#"<path d="M8 1.8l5.2 2v4c0 3.2-2.3 5.4-5.2 6.4-2.9-1-5.2-3.2-5.2-6.4v-4z"/><path d="M5.8 8l1.6 1.6 2.9-3"/>"#,
             Icon::Search => r#"<circle cx="7" cy="7" r="4.4"/><path d="M10.2 10.2l3.6 3.6"/>"#,
@@ -96,9 +117,17 @@ impl Icon {
             Icon::Spinner => r#"<path d="M8 2.2a5.8 5.8 0 1 1-5.8 5.8"/>"#,
             Icon::Code => r#"<path d="M5.6 4.4L2.2 8l3.4 3.6M10.4 4.4L13.8 8l-3.4 3.6"/>"#,
             Icon::ArrowUp => r#"<path d="M8 13.2V3M3.8 7.2L8 3l4.2 4.2" stroke-width="1.7"/>"#,
+            Icon::ArrowDown => r#"<path d="M8 2.8V13M3.8 8.8L8 13l4.2-4.2" stroke-width="1.7"/>"#,
             Icon::Copy => {
                 r#"<rect x="5.4" y="5.4" width="8.4" height="8.4" rx="1.4"/><path d="M10.6 5.4V3.6c0-.8-.6-1.4-1.4-1.4H3.6c-.8 0-1.4.6-1.4 1.4v5.6c0 .8.6 1.4 1.4 1.4h1.8"/>"#
             }
+            Icon::Trash => {
+                r#"<path d="M2.6 4.4h10.8M6 4.4V2.8c0-.5.4-.9.9-.9h2.2c.5 0 .9.4.9.9v1.6M4.2 4.4l.7 8.4c.1.7.6 1.2 1.3 1.2h3.6c.7 0 1.2-.5 1.3-1.2l.7-8.4"/>"#
+            }
+            Icon::Plus => r#"<path d="M8 3v10M3 8h10"/>"#,
+            Icon::Wrap => r#"<path d="M2.5 4h11M2.5 8h8.5a2.2 2.2 0 1 1 0 4.4H8.6M10.2 10.8L8.4 12.4l1.8 1.6M2.5 12h3.2"/>"#,
+            Icon::CollapseAll => r#"<path d="M4.5 5.8L8 2.8l3.5 3M4.5 10.2L8 13.2l3.5-3"/>"#,
+            Icon::Clock => r#"<circle cx="8" cy="8" r="5.6"/><path d="M8 4.8v3.4l2.4 1.4"/>"#,
         }
     }
 
@@ -111,7 +140,8 @@ impl Icon {
     }
 }
 
-const ALL: [Icon; 23] = [
+const ALL: [Icon; 31] = [
+    Icon::Logo,
     Icon::Folder,
     Icon::FolderOpen,
     Icon::File,
@@ -126,6 +156,7 @@ const ALL: [Icon; 23] = [
     Icon::Refresh,
     Icon::ChevronRight,
     Icon::ChevronDown,
+    Icon::ChevronUp,
     Icon::Sidebar,
     Icon::Shield,
     Icon::Search,
@@ -134,7 +165,13 @@ const ALL: [Icon; 23] = [
     Icon::Spinner,
     Icon::Code,
     Icon::ArrowUp,
+    Icon::ArrowDown,
     Icon::Copy,
+    Icon::Trash,
+    Icon::Plus,
+    Icon::Wrap,
+    Icon::CollapseAll,
+    Icon::Clock,
 ];
 
 pub struct Assets;

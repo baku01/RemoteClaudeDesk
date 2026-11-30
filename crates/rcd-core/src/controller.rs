@@ -71,6 +71,7 @@ pub async fn connect(
             Some(Message::Pending) => on_status(ConnectStatus::WaitingForApproval { code: code.clone() }),
             Some(Message::Accepted { host }) => {
                 identity::known_hosts::remember(target_id, &connected.host_key);
+                identity::recent_hosts::remember(&host.id, &host.name, &host.os);
                 break host;
             }
             Some(Message::Rejected { reason }) => bail!("conexão recusada: {reason}"),

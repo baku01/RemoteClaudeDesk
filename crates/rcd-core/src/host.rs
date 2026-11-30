@@ -356,16 +356,22 @@ async fn session(
                     });
                 }
                 Ok(Some(Message::PtyOpen { cols, rows })) => {
-                    if pty.is_none() {
-                        match Pty::spawn(cols, rows, &config.root, out_tx.clone()) {
-                            Ok(p) => {
-                                pty = Some(p);
-                                activity(activity_ids.fetch_add(1, Ordering::Relaxed), "terminal interativo aberto".into(), ActivityState::Info);
-                            }
-                            Err(e) => {
-                                let _ = out_tx.send(Message::PtyOutput { data: format!("\r\n[{e:#}]\r\n").into_bytes() });
-                                let _ = out_tx.send(Message::PtyExit { code: None });
-                            }
+                    // Replace any previous (possibly exited) shell so the user can restart it.
+                    pty = None;
+                    match Pty::spawn(cols, rows, &config.root, out_tx.clone()) {
+                        Ok(p) => {
+                            pty = Some(p);
+                            activity(
+                                activity_ids.fetch_add(1, Ordering::Relaxed),
+                                "terminal interativo aberto".into(),
+                                ActivityState::Info,
+                            );
+                        }
+                        Err(e) => {
+                            let _ = out_tx.send(Message::PtyOutput {
+                                data: format!("\r\n[{e:#}]\r\n").into_bytes(),
+                            });
+                            let _ = out_tx.send(Message::PtyExit { code: None });
                         }
                     }
                 }

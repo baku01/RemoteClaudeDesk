@@ -58,8 +58,12 @@ impl AgentConfig {
 #[derive(Debug, Clone, PartialEq)]
 pub enum AgentEvent {
     TextDelta(String),
-    /// Claude is thinking (its text is not shown).
-    Thinking,
+    /// Claude started a thinking block.
+    ThinkingStarted,
+    /// A streamed chunk of Claude's thinking text.
+    ThinkingDelta(String),
+    /// Claude finished the current thinking block.
+    ThinkingFinished,
     ToolStarted {
         id: String,
         name: String,
@@ -70,6 +74,16 @@ pub enum AgentEvent {
         ok: bool,
         output: String,
     },
+}
+
+/// Lightweight check whether the local Claude Code proxy is reachable.
+pub async fn check_proxy(base_url: &str) -> bool {
+    let url = format!("{}/", base_url.trim_end_matches('/'));
+    let Ok(client) = reqwest::Client::builder().timeout(std::time::Duration::from_millis(1500)).build() else {
+        return false;
+    };
+    // Any HTTP response (even 404/401/405) proves the proxy server is listening.
+    client.get(url).send().await.is_ok()
 }
 
 /// Runs remote operations; implemented by `RemoteSession`, and by fakes in tests.
@@ -111,6 +125,11 @@ impl Agent {
     pub fn set_model(&mut self, model: String, effort: Option<String>) {
         self.config.model = model;
         self.config.effort = effort;
+    }
+
+    /// Starts a fresh conversation on the same remote host.
+    pub fn clear_history(&mut self) {
+        self.messages.clear();
     }
 
     /// One user prompt, through every tool round, until Claude ends its turn.
@@ -334,7 +353,10 @@ impl StreamedTurn {
                 }
                 let block = v["content_block"].clone();
                 if block["type"] == "thinking" {
-                    let _ = events.send(AgentEvent::Thinking);
+                    let _ = events.send(AgentEvent::ThinkingStarted);
+                    if let Some(initial) = block["thinking"].as_str().filter(|s| !s.is_empty()) {
+                        let _ = events.send(AgentEvent::ThinkingDelta(initial.to_string()));
+                    }
                 }
                 self.blocks[index] = Some(block);
             }
@@ -351,7 +373,13 @@ impl StreamedTurn {
                         let _ = events.send(AgentEvent::TextDelta(text.to_string()));
                     }
                     Some("input_json_delta") => self.partial_json[index].push_str(delta["partial_json"].as_str().unwrap_or_default()),
-                    Some("thinking_delta") => append(block, "thinking", delta["thinking"].as_str().unwrap_or_default()),
+                    Some("thinking_delta") => {
+                        let text = delta["thinking"].as_str().unwrap_or_default();
+                        append(block, "thinking", text);
+                        if !text.is_empty() {
+                            let _ = events.send(AgentEvent::ThinkingDelta(text.to_string()));
+                        }
+                    }
                     Some("signature_delta") => block["signature"] = delta["signature"].clone(),
                     _ => {}
                 }
@@ -359,7 +387,9 @@ impl StreamedTurn {
             "content_block_stop" => {
                 let index = v["index"].as_u64().unwrap_or(0) as usize;
                 if let Some(Some(block)) = self.blocks.get_mut(index) {
-                    if block["type"] == "tool_use" {
+                    if block["type"] == "thinking" {
+                        let _ = events.send(AgentEvent::ThinkingFinished);
+                    } else if block["type"] == "tool_use" {
                         let raw = self.partial_json[index].trim();
                         if !raw.is_empty() {
                             block["input"] = serde_json::from_str(raw).map_err(|e| anyhow!("entrada de ferramenta inválida: {e}"))?;
@@ -568,5 +598,61 @@ mod tests {
         assert!(local_proxy_original("~/.claude-code-proxy/originals/abc.txt").is_some());
         assert!(local_proxy_original("~/.claude-code-proxy/originals/../secret").is_none());
         assert!(local_proxy_original("src/main.rs").is_none());
+    }
+
+    #[test]
+    fn streamed_turn_emits_thinking_deltas() {
+        let mut turn = StreamedTurn::default();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let events = [
+            (
+                "content_block_start",
+                r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}"#,
+            ),
+            (
+                "content_block_delta",
+                r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Analisando "}}"#,
+            ),
+            (
+                "content_block_delta",
+                r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"o arquivo."}}"#,
+            ),
+            (
+                "content_block_delta",
+                r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig123"}}"#,
+            ),
+            ("content_block_stop", r#"{"type":"content_block_stop","index":0}"#),
+            (
+                "content_block_start",
+                r#"{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}"#,
+            ),
+            (
+                "content_block_delta",
+                r#"{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Feito."}}"#,
+            ),
+            ("content_block_stop", r#"{"type":"content_block_stop","index":1}"#),
+            ("message_stop", r#"{"type":"message_stop"}"#),
+        ];
+        for (ev, data) in events {
+            turn.apply(ev, data, &tx).unwrap();
+        }
+        let mut got = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            got.push(ev);
+        }
+        assert_eq!(
+            got,
+            vec![
+                AgentEvent::ThinkingStarted,
+                AgentEvent::ThinkingDelta("Analisando ".into()),
+                AgentEvent::ThinkingDelta("o arquivo.".into()),
+                AgentEvent::ThinkingFinished,
+                AgentEvent::TextDelta("Feito.".into()),
+            ]
+        );
+        let (blocks, _) = turn.finish();
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0]["thinking"], "Analisando o arquivo.");
+        assert_eq!(blocks[0]["signature"], "sig123");
     }
 }

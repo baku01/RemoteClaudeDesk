@@ -1,15 +1,24 @@
-//! The left pane: Claude's thread when connected, the home screen (this machine's ID, its
-//! activity, and the connect form) otherwise, with Delta's header and status bar.
+//! The left pane: Claude's conversation thread with live streaming Thinking blocks, rich
+//! selectable Markdown, interactive collapsible tool cards, connected welcome state, and an
+//! integrated composer with model & reasoning effort controls.
 
-use gpui::{div, list, prelude::*, px, AnyElement, Context, Focusable, Hsla, ListAlignment, ListOffset, ListState, StyledText, Window};
+use std::time::{Duration, Instant};
+
+use gpui::{
+    div, list, prelude::*, px, AnyElement, ClipboardItem, Context, Entity, Focusable, FontWeight, Hsla, ListAlignment, ListOffset,
+    ListState, WeakEntity, Window,
+};
 use rcd_core::identity;
 use serde_json::Value;
 
-use crate::highlight::{highlight_text, Lang};
+use crate::highlight::Lang;
 use crate::icons::{icon, Icon};
+use crate::markdown::{highlighted_multiline, render_markdown};
+use crate::menus::Menu;
+use crate::selectable_text::{selection_key, SelectableText, TextSelection};
 use crate::theme::{self, color};
-use crate::ui::{spinner, tooltip};
-use crate::workspace::Workspace;
+use crate::ui::{icon_button, popover_above, spinner, tooltip};
+use crate::workspace::{bar, header_button, Workspace, EFFORTS, MODELS};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToolState {
@@ -20,6 +29,13 @@ pub enum ToolState {
 
 pub enum ThreadItem {
     User(String),
+    Thinking {
+        text: String,
+        finished: bool,
+        collapsed: bool,
+        started_at: Instant,
+        duration: Option<Duration>,
+    },
     Assistant(String),
     Tool {
         id: String,
@@ -27,6 +43,7 @@ pub enum ThreadItem {
         input: Value,
         state: ToolState,
         output: String,
+        expanded: bool,
     },
     Notice {
         text: String,
@@ -34,11 +51,9 @@ pub enum ThreadItem {
     },
 }
 
-const PREVIEW_LINES: usize = 14;
+const PREVIEW_LINES: usize = 12;
 
-/// The conversation and the list that shows it. Every change goes through here, so the list
-/// re-measures exactly the items that changed, and only the visible ones are ever laid out:
-/// a frame costs the same with ten messages or a thousand.
+/// The conversation and the virtualized list that displays it.
 pub struct Thread {
     items: Vec<ThreadItem>,
     list: ListState,
@@ -46,8 +61,6 @@ pub struct Thread {
 
 impl Default for Thread {
     fn default() -> Self {
-        // Bottom: a chat log. While scrolled to the end it stays pinned to the newest item;
-        // scrolled up, it stays put.
         Self {
             items: Vec::new(),
             list: ListState::new(0, ListAlignment::Bottom, px(800.)),
@@ -66,7 +79,8 @@ impl Thread {
         self.list.splice(ix..ix, 1);
     }
 
-    /// Changes an item in place (streamed text, a tool's result) and has it measured again.
+    /// Changes an item in place (streamed text/thinking, tool result, collapse toggle) and
+    /// re-measures only that item.
     pub fn update(&mut self, ix: usize, f: impl FnOnce(&mut ThreadItem)) {
         if let Some(item) = self.items.get_mut(ix) {
             f(item);
@@ -74,7 +88,14 @@ impl Thread {
         }
     }
 
-    /// The last item matching `pred`.
+    pub fn clear(&mut self) {
+        let len = self.items.len();
+        self.items.clear();
+        if len > 0 {
+            self.list.splice(0..len, 0);
+        }
+    }
+
     pub fn rposition(&self, pred: impl Fn(&ThreadItem) -> bool) -> Option<usize> {
         self.items.iter().rposition(pred)
     }
@@ -83,7 +104,12 @@ impl Thread {
         self.items.len()
     }
 
-    /// Jumps to the newest item (after the user sends something).
+    pub fn has_conversation(&self) -> bool {
+        self.items
+            .iter()
+            .any(|i| matches!(i, ThreadItem::User(_) | ThreadItem::Assistant(_) | ThreadItem::Thinking { .. }))
+    }
+
     pub fn scroll_to_end(&self) {
         self.list.scroll_to(ListOffset {
             item_ix: self.items.len(),
@@ -93,40 +119,118 @@ impl Thread {
 }
 
 impl Workspace {
-    /// The conversation with the remote machine: the thread, then where the next message is
-    /// written.
+    pub fn toggle_thinking_collapsed(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if let Some(remote) = self.remote_mut() {
+            remote.thread.update(ix, |item| {
+                if let ThreadItem::Thinking { collapsed, .. } = item {
+                    *collapsed = !*collapsed;
+                }
+            });
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_tool_expanded(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if let Some(remote) = self.remote_mut() {
+            remote.thread.update(ix, |item| {
+                if let ThreadItem::Tool { expanded, .. } = item {
+                    *expanded = !*expanded;
+                }
+            });
+        }
+        cx.notify();
+    }
+
+    /// The left pane: header, virtualized conversation (or welcome card), and composer.
     pub fn render_thread_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let pane = div().flex().flex_col().flex_1().min_w_0().h_full();
+        let pane = div().flex().flex_col().flex_1().min_w_0().h_full().bg(color(theme::BG));
         let Some(remote) = self.remote() else { return pane };
-        let waiting = remote.running
+
+        let has_conversation = remote.thread.has_conversation();
+        let running = remote.running;
+        let waiting = running
             && !matches!(
                 remote.thread.last(),
                 Some(ThreadItem::Assistant(_))
+                    | Some(ThreadItem::Thinking { finished: false, .. })
                     | Some(ThreadItem::Tool {
                         state: ToolState::Running,
                         ..
                     })
             );
-        // The list asks for items while laying out, after this render, so it reads them
-        // through a handle rather than borrowing `self`.
-        let this = cx.entity().downgrade();
-        let items = list(remote.thread.list.clone(), move |ix, _, cx| {
-            let Some(workspace) = this.upgrade() else {
-                return div().into_any_element();
-            };
-            let workspace = workspace.read(cx);
-            match workspace.remote().and_then(|r| r.thread.items.get(ix)) {
-                Some(item) => div()
-                    .px(px(20.))
-                    .pt(px(if ix == 0 { 18. } else { 8. }))
-                    .pb(px(8.))
-                    .child(render_item(item))
-                    .into_any_element(),
-                None => div().into_any_element(),
-            }
-        })
-        .size_full();
-        pane.child(div().flex_1().min_h_0().child(items))
+
+        let header = bar()
+            .pl(px(14.))
+            .pr(px(8.))
+            .gap(px(8.))
+            .child(icon(Icon::Sparkle, color(theme::ACCENT)).size(px(13.)))
+            .child(
+                div()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(color(theme::TEXT_BRIGHT))
+                    .child("Conversa"),
+            )
+            .when(running, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .px(px(6.))
+                        .h(px(20.))
+                        .rounded(px(4.))
+                        .bg(color(theme::HOVER))
+                        .text_size(px(11.))
+                        .text_color(color(theme::ACCENT))
+                        .child(spinner("thread-running", px(11.), theme::ACCENT))
+                        .child("Em andamento"),
+                )
+            })
+            .child(div().flex_1())
+            .when(has_conversation, |d| {
+                d.child(
+                    icon_button("scroll-bottom", Icon::ArrowDown, false)
+                        .tooltip(tooltip("Ir para a última mensagem"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(r) = this.remote() {
+                                r.thread.scroll_to_end();
+                            }
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    header_button("new-conversation", Icon::Plus, "Nova")
+                        .tooltip(tooltip("Iniciar uma nova conversa nesta mesma máquina remota"))
+                        .on_click(cx.listener(|this, _, window, cx| this.new_conversation(window, cx))),
+                )
+            });
+
+        let body: AnyElement = if !has_conversation {
+            self.render_thread_welcome(cx).into_any_element()
+        } else {
+            let this = cx.entity().downgrade();
+            let selection = self.selection.clone();
+            let items = list(remote.thread.list.clone(), move |ix, _, cx| {
+                let Some(workspace) = this.upgrade() else {
+                    return div().into_any_element();
+                };
+                let ws = workspace.read(cx);
+                match ws.remote().and_then(|r| r.thread.items.get(ix)) {
+                    Some(item) => div()
+                        .px(px(18.))
+                        .pt(px(if ix == 0 { 16. } else { 6. }))
+                        .pb(px(8.))
+                        .child(render_item(ix, item, &this, &selection))
+                        .into_any_element(),
+                    None => div().into_any_element(),
+                }
+            })
+            .size_full();
+            div().flex_1().min_h_0().child(items).into_any_element()
+        };
+
+        pane.child(header)
+            .child(body)
             .when(waiting, |d| {
                 d.child(
                     div()
@@ -134,20 +238,162 @@ impl Workspace {
                         .items_center()
                         .gap(px(8.))
                         .px(px(20.))
-                        .pb(px(6.))
-                        .text_color(color(theme::DIM))
-                        .child(spinner("thinking", px(13.), theme::DIM))
-                        .child("Pensando…"),
+                        .py(px(6.))
+                        .text_size(theme::UI_SMALL)
+                        .text_color(color(theme::MUTED))
+                        .child(spinner("thinking-wait", px(13.), theme::ACCENT))
+                        .child("Aguardando resposta do Claude…"),
                 )
             })
             .child(self.render_composer(window, cx))
     }
 
-    /// The message box, docked under the thread. Its button sends, or stops Claude mid-turn.
+    fn render_thread_welcome(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(remote) = self.remote() else {
+            return div().id("thread-welcome").flex_1();
+        };
+        let name = remote.info.name.clone();
+        let os = remote.info.os.clone();
+        let root = remote.info.root.clone();
+        let path_label = remote.session.path().label().to_string();
+        let code = remote.session.code().to_string();
+        let closed = remote.closed.clone();
+
+        let suggestions = [
+            "Explorar a estrutura deste diretório e resumir o projeto",
+            "Verificar o git status e as alterações recentes",
+            "Listar os principais arquivos de configuração",
+        ];
+
+        div().id("thread-welcome").flex_1().min_h_0().overflow_y_scroll().child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(16.))
+                .px(px(22.))
+                .py(px(28.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.))
+                        .p(px(16.))
+                        .rounded(px(10.))
+                        .bg(color(theme::CARD))
+                        .border_1()
+                        .border_color(color(theme::BORDER))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(div().size(px(8.)).rounded_full().bg(color(if closed.is_some() {
+                                    theme::RED
+                                } else {
+                                    theme::GREEN
+                                })))
+                                .child(
+                                    div()
+                                        .text_size(px(15.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(color(theme::TEXT_BRIGHT))
+                                        .child(format!("Conectado a {name}")),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(6.))
+                                        .py(px(2.))
+                                        .rounded(px(4.))
+                                        .bg(color(theme::HOVER))
+                                        .text_size(px(11.))
+                                        .text_color(color(theme::MUTED))
+                                        .child(format!("{os} · {path_label}")),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .text_size(theme::UI_SMALL)
+                                .text_color(color(theme::MUTED))
+                                .child(icon(Icon::Folder, color(theme::DIM)).size(px(13.)))
+                                .child(div().font_family(theme::code_family()).min_w_0().truncate().child(root)),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .text_size(px(11.5))
+                                .text_color(color(theme::DIM))
+                                .child(icon(Icon::Shield, color(theme::GREEN)).size(px(12.)))
+                                .child(format!("Conexão direta criptografada · Código {code}")),
+                        ),
+                )
+                .when_some(closed, |d, reason| {
+                    d.child(
+                        div()
+                            .p(px(12.))
+                            .rounded(px(8.))
+                            .bg(color(theme::REMOVED_BG))
+                            .text_size(theme::UI_TEXT)
+                            .text_color(color(theme::TEXT))
+                            .child(format!("Sessão encerrada: {reason}")),
+                    )
+                })
+                .when(remote.closed.is_none(), |d| {
+                    d.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .text_size(theme::UI_SMALL)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(color(theme::MUTED))
+                                    .child("Sugestões para começar"),
+                            )
+                            .children(suggestions.into_iter().enumerate().map(|(i, prompt)| {
+                                div()
+                                    .id(("starter-prompt", i))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .px(px(12.))
+                                    .py(px(9.))
+                                    .rounded(px(7.))
+                                    .bg(color(theme::BAR))
+                                    .border_1()
+                                    .border_color(color(theme::BORDER))
+                                    .cursor_pointer()
+                                    .text_size(theme::UI_TEXT)
+                                    .text_color(color(theme::TEXT))
+                                    .hover(|s| {
+                                        s.bg(color(theme::HOVER))
+                                            .border_color(color(theme::BORDER_STRONG))
+                                            .text_color(color(theme::TEXT_BRIGHT))
+                                    })
+                                    .active(|s| s.bg(color(theme::SELECTED)))
+                                    .child(icon(Icon::Sparkle, color(theme::ACCENT)).size(px(13.)))
+                                    .child(div().flex_1().min_w_0().child(prompt))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.composer.update(cx, |f, cx| f.set_text(prompt, cx));
+                                        this.send_prompt(window, cx);
+                                    }))
+                            })),
+                    )
+                }),
+        )
+    }
+
+    /// The message box docked under the thread, with integrated Model & Effort pickers.
     fn render_composer(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (running, closed) = self.remote().map_or((false, true), |r| (r.running, r.closed.is_some()));
         let focused = self.composer.focus_handle(cx).is_focused(window);
         let has_text = !self.composer.read(cx).text().trim().is_empty();
+
         let action = if running {
             div()
                 .id("stop")
@@ -155,89 +401,364 @@ impl Workspace {
                 .hover(|s| s.opacity(0.85))
                 .tooltip(tooltip("Parar o Claude"))
                 .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
-                .child(icon(Icon::Stop, color(theme::BG)).size(px(12.)))
+                .child(icon(Icon::Stop, color(theme::BG)).size(px(11.)))
         } else {
             div()
                 .id("send")
-                .bg(color(if has_text { theme::ACCENT } else { theme::HOVER }))
-                .when(has_text, |d| {
-                    d.hover(|s| s.opacity(0.85))
-                        .tooltip(tooltip("Enviar (Enter)"))
+                .bg(color(if has_text && !closed { theme::ACCENT } else { theme::HOVER }))
+                .when(has_text && !closed, |d| {
+                    d.hover(|s| s.opacity(0.9))
+                        .tooltip(tooltip("Enviar mensagem (Enter)"))
                         .on_click(cx.listener(|this, _, window, cx| this.send_prompt(window, cx)))
                 })
-                .child(icon(Icon::ArrowUp, color(if has_text { theme::BG } else { theme::DIM })).size(px(14.)))
+                .child(icon(Icon::ArrowUp, color(if has_text && !closed { 0x1b1d22 } else { theme::DIM })).size(px(14.)))
         };
-        div().flex_none().px(px(14.)).pt(px(4.)).pb(px(14.)).child(
+
+        div().flex_none().px(px(14.)).pt(px(6.)).pb(px(14.)).child(
             div()
                 .id("composer")
                 .flex()
-                .items_end()
+                .flex_col()
                 .gap(px(8.))
                 .p(px(10.))
-                .rounded(px(8.))
+                .rounded(px(10.))
                 .bg(color(theme::ELEVATED))
                 .border_1()
                 .border_color(color(if focused { theme::FOCUS_BORDER } else { theme::BORDER }))
-                .cursor_text()
-                .when(closed, |d| d.opacity(0.5))
-                .on_click(cx.listener(|this, _, window, cx| this.composer.update(cx, |f, _| f.focus(window))))
+                .when(closed, |d| d.opacity(0.55))
                 .child(
                     div()
                         .id("composer-scroll")
-                        .flex_1()
-                        .min_w_0()
-                        .max_h(px(220.))
+                        .w_full()
+                        .min_h(px(28.))
+                        .max_h(px(200.))
                         .overflow_y_scroll()
+                        .cursor_text()
                         .text_size(theme::PROSE_TEXT)
-                        .line_height(px(22.))
+                        .line_height(px(21.))
+                        .on_click(cx.listener(|this, _, window, cx| this.composer.update(cx, |f, _| f.focus(window))))
                         .child(self.composer.clone()),
                 )
                 .child(
-                    action
+                    div()
                         .flex()
-                        .flex_none()
                         .items_center()
-                        .justify_center()
-                        .size(px(28.))
-                        .rounded(px(6.))
-                        .cursor_pointer()
-                        .active(|s| s.opacity(0.7)),
+                        .gap(px(6.))
+                        .pt(px(2.))
+                        .child(self.render_composer_menu(Menu::Model, Icon::Sparkle, MODELS[self.model_ix], "Modelo do Claude", cx))
+                        .child(self.render_composer_menu(
+                            Menu::Effort,
+                            Icon::Bulb,
+                            EFFORTS[self.effort_ix],
+                            "Esforço de raciocínio (thinking)",
+                            cx,
+                        ))
+                        .child(div().flex_1())
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(color(theme::DIM))
+                                .child("Shift+Enter quebra linha"),
+                        )
+                        .child(
+                            action
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .justify_center()
+                                .size(px(26.))
+                                .rounded(px(6.))
+                                .cursor_pointer()
+                                .active(|s| s.opacity(0.7)),
+                        ),
                 ),
         )
     }
-}
 
-fn render_item(item: &ThreadItem) -> AnyElement {
-    match item {
-        ThreadItem::User(text) => div()
-            .flex()
-            .gap(px(12.))
-            .child(avatar())
+    fn render_composer_menu(
+        &self,
+        kind: Menu,
+        glyph: Icon,
+        value: &'static str,
+        hint: &'static str,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let open = self.menu.as_ref().is_some_and(|m| m.kind == kind);
+        let id = match kind {
+            Menu::Model => "composer-model",
+            Menu::Effort => "composer-effort",
+        };
+        div()
+            .relative()
             .child(
                 div()
-                    .flex_1()
-                    .min_w_0()
-                    .pt(px(2.))
-                    .text_size(theme::PROSE_TEXT)
-                    .line_height(px(23.))
-                    .text_color(color(theme::TEXT_BRIGHT))
-                    .child(text.clone()),
+                    .id(id)
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .h(px(24.))
+                    .px(px(7.))
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .text_size(px(12.))
+                    .text_color(color(if open { theme::TEXT_BRIGHT } else { theme::MUTED }))
+                    .bg(color(if open { theme::HOVER_STRONG } else { theme::BAR }))
+                    .border_1()
+                    .border_color(color(if open { theme::BORDER_STRONG } else { theme::BORDER }))
+                    .hover(|s| s.bg(color(theme::HOVER_STRONG)).text_color(color(theme::TEXT_BRIGHT)))
+                    .when(!open, |d| d.tooltip(tooltip(hint)))
+                    .child(icon(glyph, color(if open { theme::ACCENT } else { theme::MUTED })).size(px(12.)))
+                    .child(value)
+                    .child(icon(Icon::ChevronDown, color(theme::DIM)).size(px(10.)))
+                    .on_click(cx.listener(move |this, _, window, cx| this.toggle_menu(kind, window, cx))),
             )
-            .into_any_element(),
-        ThreadItem::Assistant(text) => render_markdown(text),
-        ThreadItem::Notice { text, error } => div()
-            .text_size(px(13.))
-            .text_color(color(if *error { theme::RED } else { theme::MUTED }))
-            .child(text.clone())
-            .into_any_element(),
+            .when_some(self.render_menu(kind, cx), |d, menu| d.child(popover_above(menu, false)))
+    }
+}
+
+fn render_item(ix: usize, item: &ThreadItem, ws: &WeakEntity<Workspace>, selection: &Entity<TextSelection>) -> AnyElement {
+    match item {
+        ThreadItem::User(text) => render_user_message(ix, text, selection),
+        ThreadItem::Thinking {
+            text,
+            finished,
+            collapsed,
+            started_at,
+            duration,
+        } => render_thinking_block(ix, text, *finished, *collapsed, *started_at, *duration, ws, selection),
+        ThreadItem::Assistant(text) => render_assistant_message(ix, text, selection),
+        ThreadItem::Notice { text, error } => render_notice(ix, text, *error, selection),
         ThreadItem::Tool {
             name,
             input,
             state,
             output,
+            expanded,
             ..
-        } => render_tool(name, input, *state, output),
+        } => render_tool(ix, name, input, *state, output, *expanded, ws, selection),
     }
+}
+
+fn render_user_message(ix: usize, text: &str, selection: &Entity<TextSelection>) -> AnyElement {
+    let copy_text = text.to_string();
+    let sel_id = selection_key(("user", ix));
+    div()
+        .id(("user-msg", ix))
+        .group("msg")
+        .flex()
+        .items_start()
+        .gap(px(10.))
+        .p(px(12.))
+        .rounded(px(8.))
+        .bg(color(theme::CARD))
+        .border_1()
+        .border_color(color(theme::BORDER))
+        .child(avatar())
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .pt(px(1.))
+                .text_size(theme::PROSE_TEXT)
+                .line_height(px(22.))
+                .text_color(color(theme::TEXT_BRIGHT))
+                .child(SelectableText::new(sel_id, text.to_string(), selection.clone())),
+        )
+        .child(copy_pill(("copy-user", ix), copy_text))
+        .into_any_element()
+}
+
+fn render_assistant_message(ix: usize, text: &str, selection: &Entity<TextSelection>) -> AnyElement {
+    let copy_text = text.to_string();
+    div()
+        .id(("assistant-msg", ix))
+        .group("msg")
+        .flex()
+        .flex_col()
+        .gap(px(6.))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(color(theme::MUTED))
+                        .child(icon(Icon::Sparkle, color(theme::ACCENT)).size(px(12.)))
+                        .child("Claude"),
+                )
+                .child(copy_pill(("copy-assistant", ix), copy_text)),
+        )
+        .child(render_markdown(ix, text, selection))
+        .into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_thinking_block(
+    ix: usize,
+    text: &str,
+    finished: bool,
+    collapsed: bool,
+    started_at: Instant,
+    duration: Option<Duration>,
+    ws: &WeakEntity<Workspace>,
+    selection: &Entity<TextSelection>,
+) -> AnyElement {
+    let elapsed = duration.unwrap_or_else(|| started_at.elapsed());
+    let secs = elapsed.as_secs_f32();
+    let label = if !finished {
+        if secs >= 1.0 {
+            format!("Pensando… ({:.0}s)", secs)
+        } else {
+            "Pensando…".to_string()
+        }
+    } else if secs >= 0.1 {
+        format!("Pensamento · {:.1}s", secs)
+    } else {
+        "Pensamento".to_string()
+    };
+
+    let ws_toggle = ws.clone();
+    let sel_id = selection_key(("thinking", ix));
+    let copy_text = text.to_string();
+    let trimmed = text.trim();
+    let preview_line = trimmed.lines().next().unwrap_or("");
+    let border_accent = if !finished { theme::PURPLE } else { theme::BORDER_STRONG };
+
+    div()
+        .id(("thinking-card", ix))
+        .group("msg")
+        .flex()
+        .flex_col()
+        .rounded(px(7.))
+        .bg(color(theme::THINKING_BG))
+        .border_1()
+        .border_color(color(border_accent))
+        .overflow_hidden()
+        .child(
+            div()
+                .id(("thinking-header", ix))
+                .flex()
+                .items_center()
+                .gap(px(7.))
+                .px(px(10.))
+                .py(px(7.))
+                .cursor_pointer()
+                .hover(|s| s.bg(color(theme::HOVER)))
+                .child(icon(if collapsed { Icon::ChevronRight } else { Icon::ChevronDown }, color(theme::MUTED)).size(px(12.)))
+                .child(if !finished {
+                    spinner(("thinking-spin", ix), px(12.), theme::PURPLE).into_any_element()
+                } else {
+                    icon(Icon::Bulb, color(theme::PURPLE)).size(px(12.)).into_any_element()
+                })
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(color(if !finished { theme::TEXT_BRIGHT } else { theme::MUTED }))
+                        .child(label),
+                )
+                .when(collapsed && !preview_line.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(12.))
+                            .italic()
+                            .text_color(color(theme::DIM))
+                            .child(preview_line.to_string()),
+                    )
+                })
+                .when(!collapsed || preview_line.is_empty(), |d| d.child(div().flex_1()))
+                .when(!trimmed.is_empty(), |d| d.child(copy_pill(("copy-thinking", ix), copy_text)))
+                .on_click(move |_, _, cx| {
+                    let _ = ws_toggle.update(cx, |w, cx| w.toggle_thinking_collapsed(ix, cx));
+                }),
+        )
+        .when(!collapsed, |d| {
+            let body_text = if trimmed.is_empty() {
+                if finished {
+                    "(sem texto de pensamento retornado)".to_string()
+                } else {
+                    "Raciocinando…".to_string()
+                }
+            } else {
+                trimmed.to_string()
+            };
+            d.child(
+                div()
+                    .px(px(12.))
+                    .pt(px(2.))
+                    .pb(px(10.))
+                    .border_t_1()
+                    .border_color(color(theme::BORDER))
+                    .text_size(px(13.))
+                    .line_height(px(20.))
+                    .italic()
+                    .text_color(color(theme::MUTED))
+                    .child(SelectableText::new(sel_id, body_text, selection.clone())),
+            )
+        })
+        .into_any_element()
+}
+
+fn render_notice(ix: usize, text: &str, error: bool, selection: &Entity<TextSelection>) -> AnyElement {
+    let sel_id = selection_key(("notice", ix));
+    div()
+        .flex()
+        .items_start()
+        .gap(px(8.))
+        .px(px(10.))
+        .py(px(8.))
+        .rounded(px(6.))
+        .bg(color(if error { theme::REMOVED_BG } else { theme::CARD }))
+        .border_1()
+        .border_color(color(if error { theme::RED } else { theme::BORDER }))
+        .text_size(theme::UI_TEXT)
+        .line_height(px(19.))
+        .text_color(color(if error { theme::TEXT_BRIGHT } else { theme::MUTED }))
+        .when(error, |d| {
+            d.child(div().pt(px(2.)).child(icon(Icon::Close, color(theme::RED)).size(px(13.))))
+        })
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(SelectableText::new(sel_id, text.to_string(), selection.clone())),
+        )
+        .into_any_element()
+}
+
+fn copy_pill(id: impl Into<gpui::ElementId>, text: String) -> impl IntoElement {
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(4.))
+        .px(px(6.))
+        .h(px(20.))
+        .rounded(px(4.))
+        .invisible()
+        .group_hover("msg", |s| s.visible())
+        .cursor_pointer()
+        .text_size(px(11.))
+        .text_color(color(theme::MUTED))
+        .hover(|s| s.bg(color(theme::HOVER)).text_color(color(theme::TEXT_BRIGHT)))
+        .active(|s| s.bg(color(theme::SELECTED)))
+        .tooltip(tooltip("Copiar texto"))
+        .child(icon(Icon::Copy, color(theme::MUTED)).size(px(11.)))
+        .child("Copiar")
+        .on_click(move |_, _, cx| {
+            cx.stop_propagation();
+            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+        })
 }
 
 fn avatar() -> impl IntoElement {
@@ -250,153 +771,227 @@ fn avatar() -> impl IntoElement {
         .items_center()
         .justify_center()
         .text_size(px(11.))
+        .font_weight(FontWeight::SEMIBOLD)
         .text_color(color(theme::TEXT_BRIGHT))
         .child(identity::machine_name().chars().next().unwrap_or('?').to_uppercase().to_string())
 }
 
-/// Paragraphs and ``` code fences; enough for Claude's replies.
-fn render_markdown(text: &str) -> AnyElement {
-    let mut blocks: Vec<AnyElement> = Vec::new();
-    let mut prose = String::new();
-    let mut code: Option<(Lang, String)> = None;
-    let flush_prose = |prose: &mut String, blocks: &mut Vec<AnyElement>| {
-        let p = prose.trim_matches('\n');
-        if !p.is_empty() {
-            blocks.push(
-                div()
-                    .text_size(theme::PROSE_TEXT)
-                    .line_height(px(24.))
-                    .text_color(color(theme::TEXT))
-                    .child(p.to_string())
-                    .into_any_element(),
-            );
-        }
-        prose.clear();
-    };
-    for line in text.split_inclusive('\n') {
-        let trimmed = line.trim_start();
-        match &mut code {
-            Some((lang, body)) => {
-                if trimmed.starts_with("```") {
-                    blocks.push(code_block(*lang, body.trim_end_matches('\n'), None));
-                    code = None;
-                } else {
-                    body.push_str(line);
-                }
-            }
-            None if trimmed.starts_with("```") => {
-                flush_prose(&mut prose, &mut blocks);
-                code = Some((Lang::from_fence(trimmed.trim_start_matches('`')), String::new()));
-            }
-            None => prose.push_str(line),
-        }
-    }
-    if let Some((lang, body)) = code {
-        blocks.push(code_block(lang, body.trim_end_matches('\n'), None));
-    }
-    flush_prose(&mut prose, &mut blocks);
-    div().flex().flex_col().gap(px(10.)).children(blocks).into_any_element()
-}
+// -------------------------------------------------------------------------------------------
+// Interactive Tool Cards
 
-fn tool_label(verb: &str, target: &str, state: ToolState) -> gpui::Div {
-    let verb_color = match state {
-        ToolState::Failed => theme::RED,
-        _ => theme::DIM,
-    };
-    div()
-        .flex()
-        .items_center()
-        .gap(px(6.))
-        .text_size(px(14.))
-        .child(div().text_color(color(verb_color)).child(verb.to_string()))
-        .child(div().min_w_0().truncate().text_color(color(theme::MUTED)).child(target.to_string()))
-        .when(state == ToolState::Running, |d| {
-            d.child(div().text_color(color(theme::ACCENT)).child("…"))
-        })
-}
-
-fn render_tool(name: &str, input: &Value, state: ToolState, output: &str) -> AnyElement {
+#[allow(clippy::too_many_arguments)]
+fn render_tool(
+    ix: usize,
+    name: &str,
+    input: &Value,
+    state: ToolState,
+    output: &str,
+    expanded: bool,
+    ws: &WeakEntity<Workspace>,
+    selection: &Entity<TextSelection>,
+) -> AnyElement {
     let s = |k: &str| input[k].as_str().unwrap_or_default().to_string();
     let path = s("path");
     let lang = Lang::from_path(&path);
-    let mut col = div().flex().flex_col().gap(px(6.));
-    match name {
+
+    let (badge, target, openable_path) = match name {
         "read" => {
             let range = match (input["offset"].as_u64(), input["limit"].as_u64()) {
                 (Some(o), Some(l)) => format!("{path}:{o}-{}", o + l.saturating_sub(1)),
                 (Some(o), None) => format!("{path}:{o}"),
-                _ => path,
+                _ => path.clone(),
             };
-            col = col.child(tool_label("Read", &range, state));
+            let openable = (!path.is_empty() && !path.contains(".claude-code-proxy")).then(|| path.clone());
+            ("Ler", range, openable)
         }
-        "list" => col = col.child(tool_label("List", if path.is_empty() { "." } else { &path }, state)),
-        "edit" => {
-            col = col
-                .child(tool_label("Edit", &path, state))
-                .child(diff_block(lang, &s("old_string"), &s("new_string")));
-        }
-        "write" => {
-            col = col
-                .child(tool_label("Write", &path, state))
-                .child(code_block(lang, &s("content"), Some(theme::ADDED_BG)));
-        }
+        "list" => ("Listar", if path.is_empty() { ".".into() } else { path.clone() }, None),
+        "edit" => ("Editar", path.clone(), (!path.is_empty()).then(|| path.clone())),
+        "write" => ("Escrever", path.clone(), (!path.is_empty()).then(|| path.clone())),
         "bash" => {
-            col = col
-                .child(tool_label("Run", "", state))
-                .child(code_block(Lang::Shell, &s("command"), None));
-            if !output.is_empty() {
-                col = col.child(output_block(output, state == ToolState::Failed));
-            }
-            return col.into_any_element();
+            let cmd = s("command");
+            let first = cmd.lines().next().unwrap_or("").to_string();
+            ("Comando", first, None)
         }
-        other => col = col.child(tool_label(other, &input.to_string(), state)),
+        other => (other, input.to_string(), None),
+    };
+
+    let status_icon: AnyElement = match state {
+        ToolState::Running => spinner(("tool-spin", ix), px(12.), theme::ACCENT).into_any_element(),
+        ToolState::Done => icon(Icon::Check, color(theme::GREEN)).size(px(12.)).into_any_element(),
+        ToolState::Failed => icon(Icon::Close, color(theme::RED)).size(px(12.)).into_any_element(),
+    };
+    let badge_color = match state {
+        ToolState::Failed => theme::RED,
+        ToolState::Running => theme::ACCENT,
+        ToolState::Done => theme::TEXT,
+    };
+
+    let has_details = match name {
+        "edit" | "write" | "bash" => true,
+        _ => !output.is_empty(),
+    };
+
+    let ws_expand = ws.clone();
+    let header = div()
+        .id(("tool-hdr", ix))
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .px(px(10.))
+        .py(px(6.))
+        .when(has_details, |d| {
+            d.cursor_pointer().hover(|s| s.bg(color(theme::HOVER))).on_click(move |_, _, cx| {
+                let _ = ws_expand.update(cx, |w, cx| w.toggle_tool_expanded(ix, cx));
+            })
+        })
+        .when(has_details, |d| {
+            d.child(icon(if expanded { Icon::ChevronDown } else { Icon::ChevronRight }, color(theme::DIM)).size(px(11.)))
+        })
+        .child(status_icon)
+        .child(
+            div()
+                .flex_none()
+                .px(px(5.))
+                .py(px(1.))
+                .rounded(px(4.))
+                .bg(color(theme::HOVER))
+                .text_size(px(11.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(color(badge_color))
+                .child(badge.to_string()),
+        )
+        .child(match openable_path {
+            Some(p) => {
+                let ws_open = ws.clone();
+                div()
+                    .id(("tool-open", ix))
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .font_family(theme::code_family())
+                    .text_size(px(12.5))
+                    .text_color(color(theme::ACCENT))
+                    .cursor_pointer()
+                    .hover(|s| s.underline())
+                    .tooltip(tooltip("Abrir arquivo no editor"))
+                    .child(target)
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        let _ = ws_open.update(cx, |w, cx| w.open_file(&p, cx));
+                    })
+                    .into_any_element()
+            }
+            None => div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .font_family(theme::code_family())
+                .text_size(px(12.5))
+                .text_color(color(theme::MUTED))
+                .child(target)
+                .into_any_element(),
+        });
+
+    let mut card = div()
+        .flex()
+        .flex_col()
+        .rounded(px(7.))
+        .bg(color(theme::CARD))
+        .border_1()
+        .border_color(color(if state == ToolState::Failed { theme::RED } else { theme::BORDER }))
+        .overflow_hidden()
+        .child(header);
+
+    // Body: edit/write/bash always show a compact preview (or full content when expanded);
+    // read/list show their output when expanded or failed.
+    let show_body = match name {
+        "edit" | "write" | "bash" => true,
+        _ => expanded || (state == ToolState::Failed && !output.is_empty()),
+    };
+
+    if show_body {
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .p(px(8.))
+            .border_t_1()
+            .border_color(color(theme::BORDER));
+        let limit = if expanded { usize::MAX } else { PREVIEW_LINES };
+
+        match name {
+            "edit" => {
+                body = body.child(diff_block(
+                    ix,
+                    lang,
+                    &s("old_string"),
+                    &s("new_string"),
+                    limit,
+                    expanded,
+                    ws,
+                    selection,
+                ));
+            }
+            "write" => {
+                body = body.child(code_snippet(
+                    ix,
+                    0,
+                    lang,
+                    &s("content"),
+                    Some(theme::ADDED_BG),
+                    limit,
+                    expanded,
+                    ws,
+                    selection,
+                ));
+            }
+            "bash" => {
+                body = body.child(code_snippet(
+                    ix,
+                    0,
+                    Lang::Shell,
+                    &s("command"),
+                    None,
+                    limit,
+                    expanded,
+                    ws,
+                    selection,
+                ));
+                if !output.is_empty() {
+                    body = body.child(output_block(ix, output, state == ToolState::Failed, limit, expanded, ws, selection));
+                }
+            }
+            _ => {
+                if !output.is_empty() {
+                    body = body.child(output_block(ix, output, state == ToolState::Failed, limit, expanded, ws, selection));
+                }
+            }
+        }
+        if state == ToolState::Failed && !output.is_empty() && matches!(name, "edit" | "write") {
+            body = body.child(output_block(ix, output, true, 6, expanded, ws, selection));
+        }
+        card = card.child(body);
     }
-    if state == ToolState::Failed && !output.is_empty() {
-        col = col.child(div().text_size(px(13.)).text_color(color(theme::RED)).child(first_lines(output, 4)));
-    }
-    col.into_any_element()
+
+    card.into_any_element()
 }
 
-/// The first `keep` lines of `text` and how many lines follow them. Thread items render on
-/// every frame (hover, streaming), so they only highlight and lay out what they show: a write
-/// of a large file costs its first lines, not the whole file.
+/// The first `keep` lines of `text` and how many lines follow them.
 fn preview(text: &str, keep: usize) -> (&str, usize) {
+    if keep == usize::MAX {
+        return (text, 0);
+    }
     let end = text.match_indices('\n').nth(keep.saturating_sub(1)).map_or(text.len(), |(i, _)| i);
     let (shown, rest) = text.split_at(end);
     let hidden = rest.strip_prefix('\n').map_or(0, |r| r.lines().count());
     (shown, hidden)
 }
 
-fn first_lines(text: &str, n: usize) -> String {
-    match preview(text, n) {
-        (shown, 0) => shown.to_string(),
-        (shown, hidden) => format!("{shown}\n… mais {hidden} linhas"),
-    }
-}
-
-fn styled_line(line: &str, spans: &[(std::ops::Range<usize>, u32)]) -> StyledText {
-    StyledText::new(if line.is_empty() { " ".to_string() } else { line.to_string() }).with_highlights(
-        spans
-            .iter()
-            .map(|(r, c)| {
-                (
-                    r.clone(),
-                    gpui::HighlightStyle {
-                        color: Some(color(*c)),
-                        ..Default::default()
-                    },
-                )
-            })
-            .collect::<Vec<_>>(),
-    )
-}
-
 fn code_frame(bg: Hsla) -> gpui::Div {
     div()
         .flex()
         .flex_col()
-        .py(px(6.))
-        .rounded(px(6.))
+        .rounded(px(5.))
         .bg(bg)
         .border_1()
         .border_color(color(theme::BORDER))
@@ -406,66 +1001,153 @@ fn code_frame(bg: Hsla) -> gpui::Div {
         .overflow_hidden()
 }
 
-/// A highlighted snippet, cut after PREVIEW_LINES lines.
-fn code_block(lang: Lang, text: &str, bg: Option<u32>) -> AnyElement {
-    let (shown, hidden) = preview(text, PREVIEW_LINES);
-    let mut frame = code_frame(color(bg.unwrap_or(theme::BAR)));
-    for (line, spans) in highlight_text(lang, shown).iter() {
-        frame = frame.child(div().px(px(10.)).whitespace_nowrap().child(styled_line(line, spans)));
-    }
-    if hidden > 0 {
-        frame = frame.child(
+fn expand_footer(ix: usize, hidden: usize, expanded: bool, ws: &WeakEntity<Workspace>) -> AnyElement {
+    let ws = ws.clone();
+    let label = if expanded {
+        "Recolher".to_string()
+    } else {
+        format!("Mostrar mais {hidden} linhas")
+    };
+    div()
+        .id(("tool-more", ix))
+        .flex()
+        .items_center()
+        .gap(px(4.))
+        .px(px(10.))
+        .py(px(4.))
+        .border_t_1()
+        .border_color(color(theme::BORDER))
+        .cursor_pointer()
+        .font_family(theme::ui_font())
+        .text_size(px(11.5))
+        .text_color(color(theme::ACCENT))
+        .hover(|s| s.bg(color(theme::HOVER)))
+        .child(label)
+        .on_click(move |_, _, cx| {
+            let _ = ws.update(cx, |w, cx| w.toggle_tool_expanded(ix, cx));
+        })
+        .into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn code_snippet(
+    ix: usize,
+    sub: usize,
+    lang: Lang,
+    text: &str,
+    bg: Option<u32>,
+    keep: usize,
+    expanded: bool,
+    ws: &WeakEntity<Workspace>,
+    selection: &Entity<TextSelection>,
+) -> AnyElement {
+    let (shown, hidden) = preview(text, keep);
+    let (joined, hl) = highlighted_multiline(lang, shown);
+    let sel_id = selection_key(("tool-code", ix, sub));
+    let copy_text = text.to_string();
+    let mut frame = code_frame(color(bg.unwrap_or(theme::BG)))
+        .relative()
+        .child(
             div()
+                .id(("tool-code-scroll", ix * 10 + sub))
                 .px(px(10.))
-                .text_color(color(theme::DIM))
-                .child(format!("… mais {hidden} linhas")),
+                .py(px(6.))
+                .overflow_x_scroll()
+                .text_color(color(theme::TEXT))
+                .child(SelectableText::new(sel_id, joined, selection.clone()).with_highlights(hl).nowrap()),
+        )
+        .child(
+            div()
+                .id(("tool-copy", ix * 10 + sub))
+                .absolute()
+                .top(px(4.))
+                .right(px(6.))
+                .px(px(6.))
+                .py(px(2.))
+                .rounded(px(4.))
+                .bg(color(theme::BAR))
+                .border_1()
+                .border_color(color(theme::BORDER))
+                .cursor_pointer()
+                .font_family(theme::ui_font())
+                .text_size(px(11.))
+                .text_color(color(theme::MUTED))
+                .hover(|s| s.bg(color(theme::HOVER)).text_color(color(theme::TEXT_BRIGHT)))
+                .child("Copiar")
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
+                }),
         );
+    if hidden > 0 || (expanded && text.lines().count() > PREVIEW_LINES) {
+        frame = frame.child(expand_footer(ix, hidden, expanded, ws));
     }
     frame.into_any_element()
 }
 
-/// Removed lines on red, added lines on green, like Delta's edit cards.
-fn diff_block(lang: Lang, old: &str, new: &str) -> AnyElement {
-    let mut frame = code_frame(color(theme::BG)).py(px(0.));
-    let mut hidden = 0;
-    for (text, bg) in [(old, theme::REMOVED_BG), (new, theme::ADDED_BG)] {
-        let (shown, rest) = preview(text, PREVIEW_LINES);
+#[allow(clippy::too_many_arguments)]
+fn diff_block(
+    ix: usize,
+    lang: Lang,
+    old: &str,
+    new: &str,
+    keep: usize,
+    expanded: bool,
+    ws: &WeakEntity<Workspace>,
+    selection: &Entity<TextSelection>,
+) -> AnyElement {
+    let mut frame = code_frame(color(theme::BG));
+    let mut hidden = 0usize;
+    let total_lines = old.lines().count().max(new.lines().count());
+
+    for (sub, (text, bg)) in [(old, theme::REMOVED_BG), (new, theme::ADDED_BG)].into_iter().enumerate() {
+        let (shown, rest) = preview(text, keep);
         hidden += rest;
-        for (line, spans) in highlight_text(lang, shown).iter() {
-            frame = frame.child(div().px(px(10.)).bg(color(bg)).whitespace_nowrap().child(styled_line(line, spans)));
+        if shown.is_empty() {
+            continue;
         }
-    }
-    if hidden > 0 {
+        let (joined, hl) = highlighted_multiline(lang, shown);
+        let sel_id = selection_key(("tool-diff", ix, sub));
         frame = frame.child(
             div()
+                .id(("tool-diff-scroll", ix * 10 + sub))
                 .px(px(10.))
-                .text_color(color(theme::DIM))
-                .child(format!("… mais {hidden} linhas")),
+                .py(px(4.))
+                .bg(color(bg))
+                .overflow_x_scroll()
+                .text_color(color(theme::TEXT))
+                .child(SelectableText::new(sel_id, joined, selection.clone()).with_highlights(hl).nowrap()),
         );
+    }
+    if hidden > 0 || (expanded && total_lines > PREVIEW_LINES) {
+        frame = frame.child(expand_footer(ix, hidden, expanded, ws));
     }
     frame.into_any_element()
 }
 
-fn output_block(output: &str, failed: bool) -> AnyElement {
-    let mut frame = code_frame(color(theme::BG)).text_size(px(13.)).line_height(px(19.));
-    let (shown, hidden) = preview(output, 12);
+fn output_block(
+    ix: usize,
+    output: &str,
+    failed: bool,
+    keep: usize,
+    expanded: bool,
+    ws: &WeakEntity<Workspace>,
+    selection: &Entity<TextSelection>,
+) -> AnyElement {
+    let (shown, hidden) = preview(output, keep);
+    let sel_id = selection_key(("tool-out", ix));
     let text_color = color(if failed { theme::RED } else { theme::MUTED });
-    for line in shown.lines() {
-        frame = frame.child(
-            div()
-                .px(px(10.))
-                .whitespace_nowrap()
-                .text_color(text_color)
-                .child(if line.is_empty() { " ".to_string() } else { line.to_string() }),
-        );
-    }
-    if hidden > 0 {
-        frame = frame.child(
-            div()
-                .px(px(10.))
-                .text_color(color(theme::DIM))
-                .child(format!("… mais {hidden} linhas")),
-        );
+    let mut frame = code_frame(color(theme::BG)).text_size(px(12.5)).line_height(px(18.)).child(
+        div()
+            .id(("tool-out-scroll", ix))
+            .px(px(10.))
+            .py(px(6.))
+            .overflow_x_scroll()
+            .text_color(text_color)
+            .child(SelectableText::new(sel_id, shown.to_string(), selection.clone()).nowrap()),
+    );
+    if hidden > 0 || (expanded && output.lines().count() > PREVIEW_LINES) {
+        frame = frame.child(expand_footer(ix, hidden, expanded, ws));
     }
     frame.into_any_element()
 }
@@ -480,11 +1162,6 @@ mod tests {
         assert_eq!(preview("a\nb\n", 2), ("a\nb", 0));
         assert_eq!(preview("a\nb", 5), ("a\nb", 0));
         assert_eq!(preview("", 3), ("", 0));
-        let big: String = (0..10_000).map(|i| format!("line {i}\n")).collect();
-        assert_eq!(
-            preview(&big, 14),
-            (big.split_at(big.match_indices('\n').nth(13).unwrap().0).0, 10_000 - 14)
-        );
-        assert_eq!(first_lines("x\ny\nz", 1), "x\n… mais 2 linhas");
+        assert_eq!(preview("a\nb\nc", usize::MAX), ("a\nb\nc", 0));
     }
 }

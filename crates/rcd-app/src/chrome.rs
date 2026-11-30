@@ -1,22 +1,11 @@
 //! The window chrome: the title bar on top and the status bar at the bottom.
-//!
-//! The window is created with a transparent title bar (`appears_transparent`), so the app
-//! draws its own. On macOS the system still draws the traffic lights; on Windows GPUI hides the
-//! whole caption, so minimize/maximize/close are drawn here, and each is tagged with a
-//! `WindowControlArea` that GPUI reports to Windows' hit test (HTMINBUTTON etc.), which then
-//! behaves like the native buttons, snap layouts included.
-//!
-//! GPUI answers that hit test with the first control area under the mouse, *including* areas
-//! of elements behind the pointer's target. Every interactive element in the bar therefore
-//! occludes (`occlude()`), or Windows would read a click on it as a drag of the window.
 
-use gpui::{div, prelude::*, px, Context, MouseButton, SharedString, Window, WindowControlArea};
+use gpui::{div, prelude::*, px, Context, FontWeight, MouseButton, SharedString, Window, WindowControlArea};
 
 use crate::icons::{icon, Icon};
-use crate::menus::Menu;
 use crate::theme::{self, color};
-use crate::ui::{popover_above, shortcut, spinner, status_item, tooltip};
-use crate::workspace::{header_button, ConnectState, UpdateState, Workspace, EFFORTS, MODELS};
+use crate::ui::{shortcut, spinner, status_item, tooltip};
+use crate::workspace::{header_button, ConnectState, UpdateState, Workspace};
 
 /// Room for the traffic lights, which macOS draws over the start of the bar.
 const TRAFFIC_LIGHTS: f32 = 80.;
@@ -49,8 +38,6 @@ impl Workspace {
             .border_b_1()
             .border_color(color(theme::BORDER))
             .window_control_area(WindowControlArea::Drag)
-            // On Windows the Drag area is enough. macOS needs the app to start the move and to
-            // zoom on double click, like any title bar.
             .when(cfg!(target_os = "macos"), |bar| {
                 bar.on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, _| this.title_bar_pressed = true))
                     .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, _| this.title_bar_pressed = false))
@@ -74,15 +61,29 @@ impl Workspace {
                     .min_w_0()
                     .items_center()
                     .gap(px(8.))
+                    .child(icon(Icon::Logo, color(theme::TEXT_BRIGHT)).size(px(15.)))
                     .when_some(dot, |d, c| d.child(div().size(px(7.)).flex_none().rounded_full().bg(color(c))))
-                    .child(div().min_w_0().truncate().text_color(color(theme::TEXT_BRIGHT)).child(title))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(color(theme::TEXT_BRIGHT))
+                            .child(title),
+                    )
                     .when_some(detail, |d, text| {
-                        d.child(div().flex_none().text_color(color(theme::DIM)).child(text))
+                        d.child(
+                            div()
+                                .flex_none()
+                                .text_size(theme::UI_SMALL)
+                                .text_color(color(theme::DIM))
+                                .child(text),
+                        )
                     }),
             )
             .when(connected, |bar| bar.child(self.render_session_controls(cx)))
             .when(cfg!(target_os = "windows"), |bar| bar.child(windows_caption_buttons(window)))
-            .when(!cfg!(target_os = "windows"), |bar| bar.pr(px(8.)))
+            .when(!cfg!(target_os = "windows"), |bar| bar.pr(px(10.)))
     }
 
     /// What a session offers: its terminal, leaving it, and which panes show.
@@ -99,7 +100,7 @@ impl Workspace {
             .when(!closed, |d| {
                 d.child(
                     header_button("open-terminal", Icon::Terminal, "Terminal")
-                        .tooltip(tooltip("Abrir o terminal da máquina remota"))
+                        .tooltip(tooltip(format!("Abrir o terminal remoto  {}", shortcut("j"))))
                         .on_click(cx.listener(|this, _, window, cx| this.open_terminal(window, cx))),
                 )
             })
@@ -140,8 +141,9 @@ impl Workspace {
             ConnectState::Connecting { .. } => (rcd_core::identity::machine_name(), "Conectando"),
             ConnectState::Idle { .. } => (rcd_core::identity::machine_name(), "Este computador"),
         };
-        let connected = self.remote().is_some();
         let running = self.remote().is_some_and(|r| r.running);
+        let cursor = self.active_editor_cursor();
+
         div()
             .flex()
             .flex_none()
@@ -170,14 +172,34 @@ impl Workspace {
                 )
             })
             .child(div().flex_1())
+            .when_some(cursor, |d, (line, col)| {
+                d.child(
+                    div()
+                        .px(px(6.))
+                        .font_family(theme::code_family())
+                        .text_size(px(11.5))
+                        .text_color(color(theme::MUTED))
+                        .child(format!("Ln {line}, Col {col}")),
+                )
+            })
+            .when(running, |d| d.child(spinner("running", px(13.), theme::ACCENT)))
+            .child(self.render_proxy_status(cx))
             .child(self.render_network_status())
             .child(self.render_update_status(cx))
-            .when(running, |d| d.child(spinner("running", px(13.), theme::ACCENT)))
-            // Model and effort apply to the conversation, so they show with one.
-            .when(connected, |d| {
-                d.child(self.render_menu_trigger(Menu::Effort, Icon::Bulb, EFFORTS[self.effort_ix], "Esforço de raciocínio", cx))
-                    .child(self.render_menu_trigger(Menu::Model, Icon::Sparkle, MODELS[self.model_ix], "Modelo", cx))
-            })
+    }
+
+    fn render_proxy_status(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let (dot, label) = match self.proxy_online {
+            Some(true) => (theme::GREEN, "Proxy"),
+            Some(false) => (theme::RED, "Proxy offline"),
+            None => (theme::YELLOW, "Proxy…"),
+        };
+        let tip = format!("Proxy do Claude Code em {}. Clique para testar novamente.", self.proxy_url);
+        status_item("proxy-status", false)
+            .tooltip(tooltip(tip))
+            .child(div().size(px(7.)).rounded_full().bg(color(dot)))
+            .child(label)
+            .on_click(cx.listener(|this, _, _, cx| this.check_proxy_status(cx)))
     }
 
     /// Whether others can reach this computer by its ID, and how. Hover explains.
@@ -185,10 +207,10 @@ impl Workspace {
         use rcd_core::net::{DhtState, NatKind};
         let net = &self.net;
         let (dot, label) = match (net.dht, net.published, net.nat) {
-            (_, _, NatKind::Blocked) => (theme::RED, "Internet: UDP bloqueado"),
-            (DhtState::Ready, true, _) => (theme::GREEN, "Encontrável pela internet"),
-            (DhtState::Starting, _, _) | (DhtState::Ready, false, _) => (theme::YELLOW, "Conectando à internet…"),
-            _ if !net.refreshed => (theme::YELLOW, "Verificando a rede…"),
+            (_, _, NatKind::Blocked) => (theme::RED, "UDP bloqueado"),
+            (DhtState::Ready, true, _) => (theme::GREEN, "Internet direta"),
+            (DhtState::Starting, _, _) | (DhtState::Ready, false, _) => (theme::YELLOW, "Conectando DHT…"),
+            _ if !net.refreshed => (theme::YELLOW, "Verificando rede…"),
             _ => (theme::YELLOW, "Só rede local"),
         };
         let mut details = vec![net.nat.label().to_string()];
@@ -216,33 +238,6 @@ impl Workspace {
             .child(label)
     }
 
-    /// A status bar control that opens `kind`'s menu above it.
-    fn render_menu_trigger(
-        &self,
-        kind: Menu,
-        glyph: Icon,
-        value: &'static str,
-        hint: &'static str,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let open = self.menu.as_ref().is_some_and(|m| m.kind == kind);
-        let id = match kind {
-            Menu::Model => "model",
-            Menu::Effort => "effort",
-        };
-        div()
-            .relative()
-            .child(
-                status_item(id, open)
-                    .child(icon(glyph, color(if open { theme::TEXT } else { theme::MUTED })).size(px(13.)))
-                    .child(value)
-                    .child(icon(Icon::ChevronDown, color(theme::DIM)).size(px(11.)))
-                    .when(!open, |d| d.tooltip(tooltip(hint)))
-                    .on_click(cx.listener(move |this, _, window, cx| this.toggle_menu(kind, window, cx))),
-            )
-            .when_some(self.render_menu(kind, cx), |d, menu| d.child(popover_above(menu, true)))
-    }
-
     fn render_update_status(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let item = |text: String, c: u32| {
             status_item("update", false)
@@ -263,11 +258,11 @@ impl Workspace {
                 .child(spinner("update-spinner", px(13.), theme::MUTED))
                 .child(format!("Baixando v{v}…"))
                 .into_any_element(),
-            UpdateState::Ready(v) => item(format!("Reiniciar para usar v{v}"), theme::GREEN)
+            UpdateState::Ready(v) => item(format!("Reiniciar para v{v}"), theme::GREEN)
                 .on_click(cx.listener(|this, _, _, cx| this.restart_for_update(cx)))
                 .into_any_element(),
             UpdateState::Failed(e) => div()
-                .max_w(px(320.))
+                .max_w(px(300.))
                 .truncate()
                 .text_color(color(theme::RED))
                 .child(format!("Falha na atualização: {e}"))
@@ -285,7 +280,7 @@ fn pane_toggle(id: &'static str, glyph: Icon, label: &'static str, on: bool) -> 
         .items_center()
         .gap(px(5.))
         .h(px(24.))
-        .px(px(7.))
+        .px(px(8.))
         .rounded(px(5.))
         .cursor_pointer()
         .text_color(color(fg))

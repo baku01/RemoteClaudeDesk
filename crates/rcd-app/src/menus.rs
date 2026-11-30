@@ -69,6 +69,8 @@ impl MenuState {
                 cx.notify();
             }
             TextFieldEvent::Submit => this.menu_confirm(window, cx),
+            TextFieldEvent::HistoryPrev => this.menu_move(-1, cx),
+            TextFieldEvent::HistoryNext => this.menu_move(1, cx),
         });
         Self {
             focus: cx.focus_handle(),

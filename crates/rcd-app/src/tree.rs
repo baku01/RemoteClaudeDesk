@@ -1,14 +1,15 @@
-//! The right pane: the remote file tree, loaded one directory at a time.
+//! The right pane: the remote file tree, loaded one directory at a time, with live search
+//! filtering, folder disclosure chevrons, loading indicators, and collapse-all.
 
 use std::collections::{HashMap, HashSet};
 
-use gpui::{div, prelude::*, px, Context, FontWeight, SharedString};
+use gpui::{div, prelude::*, px, Context, Focusable, FontWeight, SharedString, Window};
 use rcd_core::protocol::Op;
 use rcd_core::tools::DirEntry;
 
 use crate::icons::{icon, Icon};
 use crate::theme::{self, color};
-use crate::ui::{icon_button, shortcut, tooltip};
+use crate::ui::{icon_button, spinner, tooltip};
 use crate::workspace::{bar, Workspace};
 
 pub struct Tree {
@@ -16,15 +17,23 @@ pub struct Tree {
     windows: bool,
     children: HashMap<String, Vec<DirEntry>>,
     expanded: HashSet<String>,
+    loading: HashSet<String>,
     pub selected: Option<String>,
 }
 
-struct Row {
-    path: String,
-    name: String,
-    depth: usize,
-    dir: bool,
-    open: bool,
+enum RowKind {
+    Entry {
+        path: String,
+        name: String,
+        depth: usize,
+        dir: bool,
+        open: bool,
+        loading: bool,
+    },
+    Empty {
+        parent: String,
+        depth: usize,
+    },
 }
 
 impl Tree {
@@ -36,6 +45,7 @@ impl Tree {
             windows,
             children: HashMap::new(),
             expanded,
+            loading: HashSet::new(),
             selected: None,
         }
     }
@@ -82,36 +92,96 @@ impl Tree {
         rel.unwrap_or(path).replace('\\', "/")
     }
 
-    fn rows(&self) -> Vec<Row> {
+    pub fn collapse_all(&mut self) {
+        self.expanded.clear();
+        self.expanded.insert(self.root.clone());
+    }
+
+    fn rows(&self, filter: &str) -> Vec<RowKind> {
         let mut out = Vec::new();
-        self.push_rows(&self.root, 1, &mut out);
+        let needle = filter.trim().to_lowercase();
+        if needle.is_empty() {
+            self.push_rows(&self.root, 0, &mut out);
+        } else {
+            self.push_filtered(&self.root, &needle, &mut out);
+        }
         out
     }
 
-    fn push_rows(&self, dir: &str, depth: usize, out: &mut Vec<Row>) {
-        let Some(entries) = self.children.get(dir) else { return };
+    fn push_rows(&self, dir: &str, depth: usize, out: &mut Vec<RowKind>) {
+        let Some(entries) = self.children.get(dir) else {
+            return;
+        };
+        if entries.is_empty() && depth > 0 {
+            out.push(RowKind::Empty {
+                parent: dir.to_string(),
+                depth,
+            });
+            return;
+        }
         for e in entries {
             let path = self.join(dir, &e.name);
             let open = e.dir && self.expanded.contains(&path);
-            out.push(Row {
+            let loading = e.dir && self.loading.contains(&path);
+            out.push(RowKind::Entry {
                 path: path.clone(),
                 name: e.name.clone(),
                 depth,
                 dir: e.dir,
                 open,
+                loading,
             });
             if open {
                 self.push_rows(&path, depth + 1, out);
             }
         }
     }
+
+    fn push_filtered(&self, dir: &str, needle: &str, out: &mut Vec<RowKind>) {
+        let Some(entries) = self.children.get(dir) else {
+            return;
+        };
+        for e in entries {
+            let path = self.join(dir, &e.name);
+            if e.name.to_lowercase().contains(needle) {
+                out.push(RowKind::Entry {
+                    path: path.clone(),
+                    name: self.relative(&path),
+                    depth: 0,
+                    dir: e.dir,
+                    open: e.dir && self.expanded.contains(&path),
+                    loading: e.dir && self.loading.contains(&path),
+                });
+            }
+            if e.dir {
+                self.push_filtered(&path, needle, out);
+            }
+        }
+    }
+}
+
+fn file_icon_color(name: &str) -> u32 {
+    let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some("rs") => theme::NUMBER,
+        Some("js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs") => theme::YELLOW,
+        Some("py" | "rb") => theme::GREEN,
+        Some("json" | "toml" | "yml" | "yaml") => theme::PURPLE,
+        Some("md" | "txt") => theme::ACCENT,
+        Some("sh" | "bash" | "zsh" | "ps1") => theme::TYPE,
+        _ => theme::MUTED,
+    }
 }
 
 impl Workspace {
     pub fn load_dir(&mut self, dir: String, cx: &mut Context<Self>) {
+        if let Some(remote) = self.remote_mut() {
+            remote.tree.loading.insert(dir.clone());
+        }
         let target = dir.clone();
         self.call_remote(Op::ListEntries { path: dir }, cx, move |this, outcome, _| {
             if let Some(remote) = this.remote_mut() {
+                remote.tree.loading.remove(&target);
                 let entries = if outcome.ok {
                     serde_json::from_str(&outcome.output).unwrap_or_default()
                 } else {
@@ -129,7 +199,7 @@ impl Workspace {
                 .tree
                 .expanded
                 .iter()
-                .filter(|d| r.tree.children.contains_key(*d))
+                .filter(|d| r.tree.children.contains_key(*d) || *d == &r.tree.root)
                 .cloned()
                 .collect(),
             None => return,
@@ -137,6 +207,13 @@ impl Workspace {
         for d in dirs {
             self.load_dir(d, cx);
         }
+    }
+
+    fn collapse_tree(&mut self, cx: &mut Context<Self>) {
+        if let Some(remote) = self.remote_mut() {
+            remote.tree.collapse_all();
+        }
+        cx.notify();
     }
 
     fn click_row(&mut self, path: String, dir: bool, cx: &mut Context<Self>) {
@@ -154,41 +231,77 @@ impl Workspace {
         }
     }
 
-    pub fn render_tree_pane(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let pane = div()
-            .flex()
-            .flex_col()
-            .flex_none()
-            .w(theme::TREE_WIDTH)
-            .h_full()
-            .bg(color(theme::BG));
-        let connected = self.remote().is_some();
+    pub fn render_tree_pane(&mut self, width: gpui::Pixels, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let pane = div().flex().flex_col().flex_none().w(width).h_full().bg(color(theme::BG));
+        let Some(remote) = self.remote() else { return pane };
+
+        let filter_text = self.tree_filter.read(cx).text().to_string();
+        let filter_focused = self.tree_filter.focus_handle(cx).is_focused(window);
+        let root_loading = remote.tree.loading.contains(&remote.tree.root);
+
         let header = bar()
             .pl(px(12.))
-            .pr(px(4.))
+            .pr(px(6.))
             .gap(px(2.))
-            .child(div().flex_1().text_color(color(theme::MUTED)).child("Arquivos"))
-            .when(connected, |d| {
-                d.child(
-                    icon_button("refresh-tree", Icon::Refresh, false)
-                        .tooltip(tooltip("Recarregar"))
-                        .on_click(cx.listener(|this, _, _, cx| this.refresh_tree(cx))),
-                )
-            })
             .child(
-                icon_button("hide-files", Icon::Panel, true)
-                    .tooltip(tooltip(format!("Ocultar arquivos  {}", shortcut("b"))))
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_files(cx))),
-            );
-        let Some(remote) = self.remote() else {
-            return pane.child(header).child(
                 div()
-                    .p(px(14.))
-                    .text_size(px(12.))
-                    .text_color(color(theme::DIM))
-                    .child("Os arquivos do computador remoto aparecem aqui."),
+                    .flex_1()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(color(theme::TEXT_BRIGHT))
+                    .child("Arquivos"),
+            )
+            .child(
+                icon_button("collapse-tree", Icon::CollapseAll, false)
+                    .tooltip(tooltip("Recolher todas as pastas"))
+                    .on_click(cx.listener(|this, _, _, cx| this.collapse_tree(cx))),
+            )
+            .child(
+                icon_button("refresh-tree", Icon::Refresh, false)
+                    .tooltip(tooltip("Recarregar arquivos"))
+                    .on_click(cx.listener(|this, _, _, cx| this.refresh_tree(cx))),
             );
-        };
+
+        let filter_bar = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .px(px(8.))
+            .py(px(6.))
+            .border_b_1()
+            .border_color(color(theme::BORDER))
+            .child(
+                div()
+                    .id("tree-filter-box")
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .w_full()
+                    .h(px(26.))
+                    .px(px(8.))
+                    .rounded(px(5.))
+                    .bg(color(theme::ELEVATED))
+                    .border_1()
+                    .border_color(color(if filter_focused { theme::FOCUS_BORDER } else { theme::BORDER }))
+                    .cursor_text()
+                    .on_click(cx.listener(|this, _, window, cx| this.tree_filter.update(cx, |f, _| f.focus(window))))
+                    .child(icon(Icon::Search, color(theme::DIM)).size(px(12.)))
+                    .child(div().flex_1().min_w_0().text_size(theme::UI_SMALL).child(self.tree_filter.clone()))
+                    .when(!filter_text.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .id("clear-tree-filter")
+                                .cursor_pointer()
+                                .rounded(px(3.))
+                                .hover(|s| s.bg(color(theme::HOVER)))
+                                .child(icon(Icon::Close, color(theme::MUTED)).size(px(11.)))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.tree_filter.update(cx, |f, cx| f.set_text("", cx));
+                                })),
+                        )
+                    }),
+            );
+
         let tree = &remote.tree;
         let root_name = tree
             .root
@@ -196,31 +309,86 @@ impl Workspace {
             .find(|s| !s.is_empty())
             .unwrap_or(&tree.root)
             .to_string();
-        let rows = tree.rows().into_iter().map(|row| {
-            let selected = tree.selected.as_deref() == Some(row.path.as_str());
-            let (path, dir) = (row.path.clone(), row.dir);
-            let glyph = match (row.dir, row.open) {
-                (true, true) => Icon::FolderOpen,
-                (true, false) => Icon::Folder,
-                _ => Icon::File,
-            };
-            div()
-                .id(SharedString::from(row.path.clone()))
+        let root_path = tree.root.clone();
+
+        let rows = tree.rows(&filter_text);
+        let no_matches = !filter_text.trim().is_empty() && rows.is_empty();
+        let rendered_rows = rows.into_iter().map(|row| match row {
+            RowKind::Entry {
+                path,
+                name,
+                depth,
+                dir,
+                open,
+                loading,
+            } => {
+                let selected = tree.selected.as_deref() == Some(path.as_str());
+                let click_path = path.clone();
+                let tip_path = path.clone();
+                let glyph = match (dir, open) {
+                    (true, true) => Icon::FolderOpen,
+                    (true, false) => Icon::Folder,
+                    _ => Icon::File,
+                };
+                let icon_col = if dir {
+                    if open {
+                        theme::ACCENT
+                    } else {
+                        theme::MUTED
+                    }
+                } else {
+                    file_icon_color(&name)
+                };
+                div()
+                    .id(SharedString::from(path))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(5.))
+                    .h(theme::TREE_ROW)
+                    .pl(px(8. + theme::TREE_INDENT * depth as f32))
+                    .pr(px(8.))
+                    .cursor_pointer()
+                    .tooltip(tooltip(tip_path))
+                    .when(selected, |d| d.bg(color(theme::SELECTED)).text_color(color(theme::TEXT_BRIGHT)))
+                    .when(!selected, |d| d.hover(|s| s.bg(color(theme::HOVER))))
+                    .child(if dir {
+                        if loading {
+                            spinner(SharedString::from(format!("dir-load:{click_path}")), px(11.), theme::ACCENT).into_any_element()
+                        } else {
+                            icon(if open { Icon::ChevronDown } else { Icon::ChevronRight }, color(theme::DIM))
+                                .size(px(11.))
+                                .into_any_element()
+                        }
+                    } else {
+                        div().w(px(11.)).flex_none().into_any_element()
+                    })
+                    .child(icon(glyph, color(icon_col)).size(px(13.)))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(color(if selected { theme::TEXT_BRIGHT } else { theme::TEXT }))
+                            .child(name),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| this.click_row(click_path.clone(), dir, cx)))
+                    .into_any_element()
+            }
+            RowKind::Empty { parent, depth } => div()
+                .id(SharedString::from(format!("empty:{parent}")))
                 .flex()
                 .flex_none()
                 .items_center()
-                .gap(px(6.))
                 .h(theme::TREE_ROW)
-                .pl(px(10. + theme::TREE_INDENT * row.depth as f32))
-                .pr(px(8.))
-                .cursor_pointer()
-                .when(selected, |d| d.bg(color(theme::SELECTED)))
-                .when(!selected, |d| d.hover(|s| s.bg(color(theme::HOVER))))
-                .child(icon(glyph, color(theme::MUTED)).size(px(13.)))
-                .child(div().min_w_0().truncate().text_color(color(theme::TEXT)).child(row.name))
-                .on_click(cx.listener(move |this, _, _, cx| this.click_row(path.clone(), dir, cx)))
+                .pl(px(24. + theme::TREE_INDENT * depth as f32))
+                .text_size(px(11.5))
+                .italic()
+                .text_color(color(theme::DIM))
+                .child("(pasta vazia)")
+                .into_any_element(),
         });
-        pane.child(header).child(
+
+        pane.child(header).child(filter_bar).child(
             div()
                 .id("tree")
                 .flex()
@@ -232,15 +400,30 @@ impl Workspace {
                 .text_size(theme::UI_TEXT)
                 .child(
                     div()
+                        .id("tree-root")
                         .flex()
                         .items_center()
+                        .gap(px(6.))
                         .h(theme::TREE_ROW)
                         .px(px(10.))
+                        .tooltip(tooltip(root_path))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(color(theme::TEXT_BRIGHT))
-                        .child(root_name),
+                        .child(icon(Icon::FolderOpen, color(theme::ACCENT)).size(px(13.)))
+                        .child(div().flex_1().min_w_0().truncate().child(root_name))
+                        .when(root_loading, |d| d.child(spinner("root-load", px(11.), theme::ACCENT))),
                 )
-                .children(rows),
+                .children(rendered_rows)
+                .when(no_matches, |d| {
+                    d.child(
+                        div()
+                            .px(px(12.))
+                            .py(px(12.))
+                            .text_size(theme::UI_SMALL)
+                            .text_color(color(theme::DIM))
+                            .child("Nenhum arquivo carregado corresponde ao filtro."),
+                    )
+                }),
         )
     }
 }

@@ -55,7 +55,9 @@ async fn main() -> anyhow::Result<()> {
         while let Some(ev) = rx.recv().await {
             match ev {
                 AgentEvent::TextDelta(t) => eprint!("{t}"),
-                AgentEvent::Thinking => {}
+                AgentEvent::ThinkingStarted => eprint!("\n[thinking] "),
+                AgentEvent::ThinkingDelta(t) => eprint!("{t}"),
+                AgentEvent::ThinkingFinished => eprintln!("\n[/thinking]"),
                 AgentEvent::ToolStarted { name, input, .. } => eprintln!("\n[tool] {name} {input}"),
                 AgentEvent::ToolFinished { ok, output, .. } => eprintln!("[result ok={ok}] {}", output.lines().next().unwrap_or("")),
             }
