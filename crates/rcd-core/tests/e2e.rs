@@ -134,7 +134,13 @@ async fn accepted_session_runs_tools_terminal_and_can_be_ended() {
     let found = tokio::time::timeout(Duration::from_secs(10), async {
         while let Some(ev) = session_events.recv().await {
             if let SessionEvent::PtyOutput(data) = ev {
-                seen.push_str(&String::from_utf8_lossy(&data));
+                let text = String::from_utf8_lossy(&data);
+                // Windows ConPTY asks for the cursor position on start and holds all output
+                // until a terminal answers; the app's emulator does, this raw client must too.
+                if text.contains("\x1b[6n") {
+                    session.pty_input(b"\x1b[1;1R".to_vec());
+                }
+                seen.push_str(&text);
                 if seen.contains("4002") {
                     return true;
                 }
