@@ -1,0 +1,18 @@
+[workspace]
+resolver = "2"
+members = ["crates/rcd-core", "crates/rcd-app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/baku01/RemoteClaudeDesk"
+
+# Dependencies (GPUI is large) are built without debug info: a debug build stays a few GB
+# smaller, and backtraces through our own crates keep their line numbers.
+[profile.dev.package."*"]
+debug = false
+
+[profile.release]
+strip = true
+lto = "thin"

@@ -1,0 +1,19 @@
+[package]
+name = "rcd-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "remote-claude-desk"
+path = "src/main.rs"
+
+[dependencies]
+rcd-core = { path = "../rcd-core" }
+alacritty_terminal = "0.26"
+anyhow = "1"
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+# `runtime_shaders` compiles the Metal shaders at startup, so building on macOS only needs
+# the Command Line Tools, not full Xcode.
+gpui = { version = "0.2.2", features = ["runtime_shaders"] }

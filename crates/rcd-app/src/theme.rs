@@ -1,0 +1,100 @@
+//! Delta's "One Dark" look, sampled from a Delta screenshot. Sizes are in logical pixels.
+
+use std::sync::OnceLock;
+
+use gpui::{px, rgb, Hsla, Pixels, SharedString};
+
+static CODE_FAMILY: OnceLock<SharedString> = OnceLock::new();
+
+/// Picks the code font once at startup, from the fonts installed.
+pub fn init_code_family(installed: &[String]) {
+    let family = if installed.iter().any(|f| f == code_font()) {
+        code_font()
+    } else {
+        code_font_fallback()
+    };
+    let _ = CODE_FAMILY.set(family.into());
+}
+
+pub fn code_family() -> SharedString {
+    CODE_FAMILY.get().cloned().unwrap_or_else(|| code_font_fallback().into())
+}
+
+pub fn color(hex: u32) -> Hsla {
+    rgb(hex).into()
+}
+
+// Surfaces
+pub const BG: u32 = 0x24272d; // panes, editor, status bar
+pub const BAR: u32 = 0x282a30; // tab bars and pane headers
+pub const BORDER: u32 = 0x2c2f37;
+pub const ACTIVE_LINE: u32 = 0x292c34;
+pub const SELECTED: u32 = 0x3d414b; // selected tree row
+pub const HOVER: u32 = 0x30333b;
+pub const ELEVATED: u32 = 0x2b2e35; // dialogs, input boxes
+pub const ADDED_BG: u32 = 0x232e2a; // added lines in diffs
+pub const REMOVED_BG: u32 = 0x33272b;
+
+// Text
+pub const TEXT: u32 = 0xc8ccd4;
+pub const TEXT_BRIGHT: u32 = 0xdce0e5;
+pub const MUTED: u32 = 0x878a98;
+pub const DIM: u32 = 0x5d626b;
+pub const LINE_NUMBER: u32 = 0x4e525a;
+pub const LINE_NUMBER_ACTIVE: u32 = 0xa1a5ab;
+
+// Accents and syntax
+pub const ACCENT: u32 = 0x74ade8;
+pub const GREEN: u32 = 0x98b577;
+pub const RED: u32 = 0xc66f6f;
+pub const YELLOW: u32 = 0xdec184;
+pub const KEYWORD: u32 = 0xb477cf;
+pub const FUNCTION: u32 = 0x73ade9;
+pub const TYPE: u32 = 0x6eb4bf;
+pub const NUMBER: u32 = 0xbf956a;
+pub const STRING: u32 = 0xa1c181;
+pub const COMMENT: u32 = 0x6b7079;
+pub const PROPERTY: u32 = 0x74ade8;
+
+pub const BAR_HEIGHT: Pixels = px(30.);
+pub const STATUS_HEIGHT: Pixels = px(30.);
+pub const TREE_WIDTH: Pixels = px(236.);
+pub const TREE_ROW: Pixels = px(22.);
+pub const TREE_INDENT: f32 = 15.;
+
+pub const UI_TEXT: Pixels = px(13.);
+pub const UI_SMALL: Pixels = px(12.);
+pub const PROSE_TEXT: Pixels = px(15.);
+pub const CODE_TEXT: Pixels = px(15.);
+pub const CODE_LINE: Pixels = px(22.);
+pub const GUTTER: Pixels = px(66.);
+
+/// Delta's code font is a 0.6 em monospace with ligatures; JetBrains Mono matches it.
+pub fn code_font() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "JetBrains Mono"
+    } else if cfg!(windows) {
+        "Cascadia Mono"
+    } else {
+        "DejaVu Sans Mono"
+    }
+}
+
+/// Used when `code_font()` is not installed.
+pub fn code_font_fallback() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "Menlo"
+    } else if cfg!(windows) {
+        "Consolas"
+    } else {
+        "monospace"
+    }
+}
+
+pub fn ui_font() -> &'static str {
+    if cfg!(windows) {
+        "Segoe UI"
+    } else {
+        ".SystemUIFont"
+    }
+}

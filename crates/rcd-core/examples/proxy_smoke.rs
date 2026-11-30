@@ -1,0 +1,67 @@
+//! End-to-end check against the real Claude Code proxy: a host on localhost (auto-accepted)
+//! in a temporary directory, and one prompt that makes Claude write and read a file there.
+//!
+//!     cargo run -p rcd-core --example proxy_smoke [model]
+//!
+//! Uses the proxy at RCD_PROXY_URL (default http://127.0.0.1:8788), so it spends a little of
+//! the Claude Code subscription.
+
+use rcd_core::agent::{Agent, AgentConfig, AgentEvent};
+use rcd_core::controller;
+use rcd_core::host::{self, HostConfig, HostEvent};
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (_host, mut host_events) = host::start(HostConfig {
+        id: "482913075".into(),
+        name: "smoke-host".into(),
+        port: 0,
+        discovery_port: None,
+        root: dir.path().to_path_buf(),
+    });
+    let Some(HostEvent::Listening { port }) = host_events.recv().await else {
+        anyhow::bail!("host did not start")
+    };
+    tokio::spawn(async move {
+        while let Some(ev) = host_events.recv().await {
+            match ev {
+                HostEvent::Incoming(req) => req.accept(),
+                HostEvent::Activity(a) => eprintln!("[host] {:?} {}", a.state, a.text),
+                other => eprintln!("[host] {other:?}"),
+            }
+        }
+    });
+
+    let (session, info, _events) =
+        controller::connect(([127, 0, 0, 1], port).into(), "482913075", |s| eprintln!("[controller] {s:?}")).await?;
+    let mut config = AgentConfig::from_env();
+    config.model = std::env::args().nth(1).unwrap_or_else(|| "claude-haiku-4-5-20251001".into());
+    config.effort = None;
+    let mut agent = Agent::new(config, &info);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let printer = tokio::spawn(async move {
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                AgentEvent::TextDelta(t) => eprint!("{t}"),
+                AgentEvent::Thinking => {}
+                AgentEvent::ToolStarted { name, input, .. } => eprintln!("\n[tool] {name} {input}"),
+                AgentEvent::ToolFinished { ok, output, .. } => eprintln!("[result ok={ok}] {}", output.lines().next().unwrap_or("")),
+            }
+        }
+    });
+    agent
+        .run_turn(
+            "Use the write tool to create smoke.txt containing exactly the line `rcd ok`, then use the read tool on it, then reply with one short sentence.",
+            &session,
+            &tx,
+        )
+        .await?;
+    drop(tx);
+    printer.await?;
+    let content = std::fs::read_to_string(dir.path().join("smoke.txt"))?;
+    eprintln!("\n\nsmoke.txt on the host: {content:?}");
+    anyhow::ensure!(content.trim() == "rcd ok", "unexpected file content");
+    eprintln!("OK");
+    Ok(())
+}

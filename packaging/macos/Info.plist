@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key>
+    <string>RemoteClaudeDesk</string>
+    <key>CFBundleDisplayName</key>
+    <string>RemoteClaudeDesk</string>
+    <key>CFBundleIdentifier</key>
+    <string>dev.remoteclaudedesk.app</string>
+    <key>CFBundleExecutable</key>
+    <string>remote-claude-desk</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>__VERSION__</string>
+    <key>CFBundleVersion</key>
+    <string>__VERSION__</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>11.0</string>
+    <key>LSApplicationCategoryType</key>
+    <string>public.app-category.developer-tools</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <!-- Shown by macOS when the app first broadcasts on the LAN to find an ID. -->
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>O RemoteClaudeDesk procura na rede local o computador com o ID digitado e recebe pedidos de conexão que você aprova.</string>
+</dict>
+</plist>
