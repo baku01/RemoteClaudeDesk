@@ -8,7 +8,9 @@ use serde_json::Value;
 
 use crate::highlight::{highlight_text, Lang};
 use crate::icons::{icon, Icon};
+use crate::menus::Menu;
 use crate::theme::{self, color};
+use crate::ui::{enter, popover_above, spinner, status_item, tooltip};
 use crate::workspace::{bar, button, header_button, ConnectState, UpdateState, Workspace, EFFORTS, MODELS};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,7 +66,6 @@ impl Workspace {
             .pl(px(if cfg!(target_os = "macos") { 78. } else { 10. }))
             .pr(px(8.))
             .gap(px(8.))
-            .child(icon(Icon::Sidebar, color(theme::MUTED)))
             .child(div().flex_1().min_w_0().truncate().text_color(color(theme::TEXT)).child(title))
             .when(connected, |d| {
                 d.child(
@@ -73,6 +74,7 @@ impl Workspace {
                 )
                 .child(header_button("disconnect", Icon::Unplug, "Desconectar").on_click(cx.listener(|this, _, _, cx| this.disconnect(cx))))
             })
+            .child(self.render_panel_toggles(cx))
     }
 
     fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -118,48 +120,60 @@ impl Workspace {
             })
             .child(div().flex_1())
             .child(self.render_update_status(cx))
-            .when(running, |d| d.child(div().text_color(color(theme::ACCENT)).child("●")))
+            .when(running, |d| d.child(spinner("running", px(13.), theme::ACCENT)))
+            .child(self.render_menu_trigger(Menu::Effort, Icon::Bulb, EFFORTS[self.effort_ix], "Esforço de raciocínio", cx))
+            .child(self.render_menu_trigger(Menu::Model, Icon::Sparkle, MODELS[self.model_ix], "Modelo", cx))
             .child(
-                div()
-                    .id("effort")
-                    .flex()
-                    .items_center()
-                    .gap(px(4.))
-                    .cursor_pointer()
-                    .hover(|s| s.text_color(color(theme::TEXT)))
-                    .child(icon(Icon::Bulb, color(theme::MUTED)).size(px(13.)))
-                    .child(EFFORTS[self.effort_ix])
-                    .on_click(cx.listener(|this, _, _, cx| this.cycle_effort(cx))),
-            )
-            .child(icon(Icon::Panel, color(theme::DIM)).size(px(13.)))
-            .child(
-                div()
-                    .id("model")
-                    .flex()
-                    .items_center()
-                    .gap(px(4.))
-                    .cursor_pointer()
-                    .hover(|s| s.text_color(color(theme::TEXT)))
-                    .child(icon(Icon::Sparkle, color(theme::MUTED)).size(px(13.)))
-                    .child(MODELS[self.model_ix])
-                    .on_click(cx.listener(|this, _, _, cx| this.cycle_model(cx))),
-            )
-            .child(
+                // Only live while Claude works; otherwise a dim, inert glyph.
                 div()
                     .id("stop")
-                    .cursor_pointer()
-                    .child(icon(Icon::Stop, color(if running { theme::RED } else { theme::DIM })).size(px(13.)))
-                    .on_click(cx.listener(|this, _, _, cx| this.stop(cx))),
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .size(px(22.))
+                    .rounded(px(5.))
+                    .when(running, |d| {
+                        d.cursor_pointer()
+                            .hover(|s| s.bg(color(theme::HOVER)))
+                            .active(|s| s.bg(color(theme::SELECTED)))
+                            .tooltip(tooltip("Parar o Claude"))
+                            .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
+                    })
+                    .child(icon(Icon::Stop, color(if running { theme::RED } else { theme::DIM })).size(px(13.))),
             )
+    }
+
+    /// A status bar control that opens `kind`'s menu above it.
+    fn render_menu_trigger(
+        &self,
+        kind: Menu,
+        glyph: Icon,
+        value: &'static str,
+        hint: &'static str,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let open = self.menu.as_ref().is_some_and(|m| m.kind == kind);
+        let id = match kind {
+            Menu::Model => "model",
+            Menu::Effort => "effort",
+        };
+        div()
+            .relative()
+            .child(
+                status_item(id, open)
+                    .child(icon(glyph, color(if open { theme::TEXT } else { theme::MUTED })).size(px(13.)))
+                    .child(value)
+                    .child(icon(Icon::ChevronDown, color(theme::DIM)).size(px(11.)))
+                    .when(!open, |d| d.tooltip(tooltip(hint)))
+                    .on_click(cx.listener(move |this, _, window, cx| this.toggle_menu(kind, window, cx))),
+            )
+            .when_some(self.render_menu(kind, cx), |d, menu| d.child(popover_above(menu, true)))
     }
 
     fn render_update_status(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let item = |id: &'static str, text: String, c: u32| {
-            div()
-                .id(id)
-                .flex()
-                .items_center()
-                .gap(px(4.))
+            status_item(id, false)
                 .text_color(color(c))
                 .child(icon(Icon::Refresh, color(c)).size(px(13.)))
                 .child(text)
@@ -167,14 +181,17 @@ impl Workspace {
         match &self.update {
             UpdateState::None => div().into_any_element(),
             UpdateState::Available(r) => item("update", format!("Atualizar para v{}", r.version), theme::ACCENT)
-                .cursor_pointer()
-                .hover(|s| s.opacity(0.85))
+                .tooltip(tooltip("Baixar e instalar a nova versão"))
                 .on_click(cx.listener(|this, _, _, cx| this.install_update(cx)))
                 .into_any_element(),
-            UpdateState::Installing(v) => item("update", format!("Baixando v{v}…"), theme::MUTED).into_any_element(),
+            UpdateState::Installing(v) => div()
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .child(spinner("update-spinner", px(13.), theme::MUTED))
+                .child(format!("Baixando v{v}…"))
+                .into_any_element(),
             UpdateState::Ready(v) => item("update", format!("Reiniciar para usar v{v}"), theme::GREEN)
-                .cursor_pointer()
-                .hover(|s| s.opacity(0.85))
                 .on_click(cx.listener(|this, _, _, cx| this.restart_for_update(cx)))
                 .into_any_element(),
             UpdateState::Failed(e) => item("update", format!("Falha na atualização: {e}"), theme::RED)
@@ -347,9 +364,25 @@ impl Workspace {
                     .gap(px(14.))
                     .px(px(20.))
                     .py(px(16.))
-                    .children(remote.thread.iter().map(render_item))
+                    // Each item fades in once, when it first appears.
+                    .children(
+                        remote
+                            .thread
+                            .iter()
+                            .enumerate()
+                            .map(|(ix, item)| enter(div().child(render_item(item)), ("item", ix), 4.)),
+                    )
                     .when(waiting, |d| {
-                        d.child(div().text_color(color(theme::DIM)).italic().child("Pensando…"))
+                        d.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .text_color(color(theme::DIM))
+                                .italic()
+                                .child(spinner("thinking", px(13.), theme::DIM))
+                                .child("Pensando…"),
+                        )
                     })
                     .when(can_type, |d| {
                         // The next message is written in place, at the end of the thread.
@@ -523,13 +556,21 @@ fn render_tool(name: &str, input: &Value, state: ToolState, output: &str) -> Any
     col.into_any_element()
 }
 
+/// The first `keep` lines of `text` and how many lines follow them. Thread items render on
+/// every frame (hover, streaming), so they only highlight and lay out what they show: a write
+/// of a large file costs its first lines, not the whole file.
+fn preview(text: &str, keep: usize) -> (&str, usize) {
+    let end = text.match_indices('\n').nth(keep.saturating_sub(1)).map_or(text.len(), |(i, _)| i);
+    let (shown, rest) = text.split_at(end);
+    let hidden = rest.strip_prefix('\n').map_or(0, |r| r.lines().count());
+    (shown, hidden)
+}
+
 fn first_lines(text: &str, n: usize) -> String {
-    let lines: Vec<&str> = text.lines().collect();
-    let mut out = lines.iter().take(n).copied().collect::<Vec<_>>().join("\n");
-    if lines.len() > n {
-        out.push_str(&format!("\n… mais {} linhas", lines.len() - n));
+    match preview(text, n) {
+        (shown, 0) => shown.to_string(),
+        (shown, hidden) => format!("{shown}\n… mais {hidden} linhas"),
     }
-    out
 }
 
 fn styled_line(line: &str, spans: &[(std::ops::Range<usize>, u32)]) -> StyledText {
@@ -566,18 +607,17 @@ fn code_frame(bg: Hsla) -> gpui::Div {
 
 /// A highlighted snippet, cut after PREVIEW_LINES lines.
 fn code_block(lang: Lang, text: &str, bg: Option<u32>) -> AnyElement {
-    let lines = highlight_text(lang, text);
-    let total = lines.len();
+    let (shown, hidden) = preview(text, PREVIEW_LINES);
     let mut frame = code_frame(color(bg.unwrap_or(theme::BAR)));
-    for (line, spans) in lines.iter().take(PREVIEW_LINES) {
+    for (line, spans) in highlight_text(lang, shown).iter() {
         frame = frame.child(div().px(px(10.)).whitespace_nowrap().child(styled_line(line, spans)));
     }
-    if total > PREVIEW_LINES {
+    if hidden > 0 {
         frame = frame.child(
             div()
                 .px(px(10.))
                 .text_color(color(theme::DIM))
-                .child(format!("… mais {} linhas", total - PREVIEW_LINES)),
+                .child(format!("… mais {hidden} linhas")),
         );
     }
     frame.into_any_element()
@@ -586,17 +626,14 @@ fn code_block(lang: Lang, text: &str, bg: Option<u32>) -> AnyElement {
 /// Removed lines on red, added lines on green, like Delta's edit cards.
 fn diff_block(lang: Lang, old: &str, new: &str) -> AnyElement {
     let mut frame = code_frame(color(theme::BG)).py(px(0.));
-    let mut shown = 0;
-    let old_lines = highlight_text(lang, old);
-    let new_lines = highlight_text(lang, new);
-    let (old_total, new_total) = (old_lines.len(), new_lines.len());
-    for (lines, bg) in [(old_lines, theme::REMOVED_BG), (new_lines, theme::ADDED_BG)] {
-        for (line, spans) in lines.iter().take(PREVIEW_LINES) {
+    let mut hidden = 0;
+    for (text, bg) in [(old, theme::REMOVED_BG), (new, theme::ADDED_BG)] {
+        let (shown, rest) = preview(text, PREVIEW_LINES);
+        hidden += rest;
+        for (line, spans) in highlight_text(lang, shown).iter() {
             frame = frame.child(div().px(px(10.)).bg(color(bg)).whitespace_nowrap().child(styled_line(line, spans)));
-            shown += 1;
         }
     }
-    let hidden = old_total + new_total - shown;
     if hidden > 0 {
         frame = frame.child(
             div()
@@ -610,10 +647,9 @@ fn diff_block(lang: Lang, old: &str, new: &str) -> AnyElement {
 
 fn output_block(output: &str, failed: bool) -> AnyElement {
     let mut frame = code_frame(color(theme::BG)).text_size(px(13.)).line_height(px(19.));
-    let lines: Vec<&str> = output.lines().collect();
-    let keep = 12;
+    let (shown, hidden) = preview(output, 12);
     let text_color = color(if failed { theme::RED } else { theme::MUTED });
-    for line in lines.iter().take(keep) {
+    for line in shown.lines() {
         frame = frame.child(
             div()
                 .px(px(10.))
@@ -622,12 +658,12 @@ fn output_block(output: &str, failed: bool) -> AnyElement {
                 .child(if line.is_empty() { " ".to_string() } else { line.to_string() }),
         );
     }
-    if lines.len() > keep {
+    if hidden > 0 {
         frame = frame.child(
             div()
                 .px(px(10.))
                 .text_color(color(theme::DIM))
-                .child(format!("… mais {} linhas", lines.len() - keep)),
+                .child(format!("… mais {hidden} linhas")),
         );
     }
     frame.into_any_element()
@@ -678,4 +714,23 @@ fn field(label: &'static str, input: AnyElement) -> impl IntoElement {
 
 fn dot(c: u32) -> impl IntoElement {
     div().size(px(8.)).flex_none().rounded_full().bg(color(c))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_keeps_the_first_lines_and_counts_the_rest() {
+        assert_eq!(preview("a\nb\nc", 2), ("a\nb", 1));
+        assert_eq!(preview("a\nb\n", 2), ("a\nb", 0));
+        assert_eq!(preview("a\nb", 5), ("a\nb", 0));
+        assert_eq!(preview("", 3), ("", 0));
+        let big: String = (0..10_000).map(|i| format!("line {i}\n")).collect();
+        assert_eq!(
+            preview(&big, 14),
+            (big.split_at(big.match_indices('\n').nth(13).unwrap().0).0, 10_000 - 14)
+        );
+        assert_eq!(first_lines("x\ny\nz", 1), "x\n… mais 2 linhas");
+    }
 }

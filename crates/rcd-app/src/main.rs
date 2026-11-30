@@ -7,11 +7,13 @@
 mod editor;
 mod highlight;
 mod icons;
+mod menus;
 mod terminal_view;
 mod text_field;
 mod theme;
 mod thread;
 mod tree;
+mod ui;
 mod workspace;
 
 use gpui::{actions, point, prelude::*, px, size, App, Application, Bounds, KeyBinding, TitlebarOptions, WindowBounds, WindowOptions};
@@ -33,6 +35,17 @@ fn main() {
         theme::init_code_family(&cx.text_system().all_font_names());
         text_field::bind_keys(cx);
         cx.bind_keys([KeyBinding::new("cmd-q", Quit, None), KeyBinding::new("alt-f4", Quit, None)]);
+        // Pane toggles (shown in their tooltips via `ui::shortcut`). Off macOS they take Shift as
+        // well, so Ctrl+B and Ctrl+E still reach the remote terminal.
+        let (editor, files) = if cfg!(target_os = "macos") {
+            ("cmd-e", "cmd-b")
+        } else {
+            ("ctrl-shift-e", "ctrl-shift-b")
+        };
+        cx.bind_keys([
+            KeyBinding::new(editor, menus::ToggleEditor, Some("Workspace")),
+            KeyBinding::new(files, menus::ToggleFiles, Some("Workspace")),
+        ]);
         cx.on_action(|_: &Quit, cx| cx.quit());
         cx.on_window_closed(|cx| {
             if cx.windows().is_empty() {

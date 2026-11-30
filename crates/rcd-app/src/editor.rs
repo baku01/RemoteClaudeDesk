@@ -210,15 +210,7 @@ impl Workspace {
         });
         let tab_bar = bar()
             .child(div().flex().h_full().min_w_0().overflow_hidden().children(tabs))
-            .child(div().flex_1())
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(10.))
-                    .pr(px(10.))
-                    .child(icon(Icon::Panel, color(theme::DIM))),
-            );
+            .child(div().flex_1());
 
         let body = match active.and_then(|ix| remote.tabs.get(ix)) {
             None => empty(

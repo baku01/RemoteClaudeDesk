@@ -8,6 +8,7 @@ use rcd_core::tools::DirEntry;
 
 use crate::icons::{icon, Icon};
 use crate::theme::{self, color};
+use crate::ui::{icon_button, shortcut, tooltip};
 use crate::workspace::{bar, Workspace};
 
 pub struct Tree {
@@ -161,19 +162,24 @@ impl Workspace {
             .w(theme::TREE_WIDTH)
             .h_full()
             .bg(color(theme::BG));
+        let connected = self.remote().is_some();
         let header = bar()
-            .px(px(10.))
-            .gap(px(10.))
-            .child(icon(Icon::Panel, color(theme::DIM)))
-            .child(div().flex_1())
+            .pl(px(12.))
+            .pr(px(4.))
+            .gap(px(2.))
+            .child(div().flex_1().text_color(color(theme::MUTED)).child("Arquivos"))
+            .when(connected, |d| {
+                d.child(
+                    icon_button("refresh-tree", Icon::Refresh, false)
+                        .tooltip(tooltip("Recarregar"))
+                        .on_click(cx.listener(|this, _, _, cx| this.refresh_tree(cx))),
+                )
+            })
             .child(
-                div()
-                    .id("refresh-tree")
-                    .cursor_pointer()
-                    .child(icon(Icon::Refresh, color(theme::DIM)))
-                    .on_click(cx.listener(|this, _, _, cx| this.refresh_tree(cx))),
-            )
-            .child(icon(Icon::Sidebar, color(theme::DIM)));
+                icon_button("hide-files", Icon::Panel, true)
+                    .tooltip(tooltip(format!("Ocultar arquivos  {}", shortcut("b"))))
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_files(cx))),
+            );
         let Some(remote) = self.remote() else {
             return pane.child(header).child(
                 div()

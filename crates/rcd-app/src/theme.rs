@@ -31,6 +31,7 @@ pub const BORDER: u32 = 0x2c2f37;
 pub const ACTIVE_LINE: u32 = 0x292c34;
 pub const SELECTED: u32 = 0x3d414b; // selected tree row
 pub const HOVER: u32 = 0x30333b;
+pub const HOVER_STRONG: u32 = 0x373b44; // hover over an already raised surface (popovers, active toggles)
 pub const ELEVATED: u32 = 0x2b2e35; // dialogs, input boxes
 pub const ADDED_BG: u32 = 0x232e2a; // added lines in diffs
 pub const REMOVED_BG: u32 = 0x33272b;

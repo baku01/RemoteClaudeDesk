@@ -25,6 +25,9 @@ pub enum Icon {
     Shield,
     Search,
     Panel,
+    Check,
+    Spinner,
+    Code,
 }
 
 const HEAD: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="black" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round">"#;
@@ -50,6 +53,9 @@ impl Icon {
             Icon::Shield => "shield",
             Icon::Search => "search",
             Icon::Panel => "panel",
+            Icon::Check => "check",
+            Icon::Spinner => "spinner",
+            Icon::Code => "code",
         }
     }
 
@@ -81,6 +87,10 @@ impl Icon {
             Icon::Shield => r#"<path d="M8 1.8l5.2 2v4c0 3.2-2.3 5.4-5.2 6.4-2.9-1-5.2-3.2-5.2-6.4v-4z"/><path d="M5.8 8l1.6 1.6 2.9-3"/>"#,
             Icon::Search => r#"<circle cx="7" cy="7" r="4.4"/><path d="M10.2 10.2l3.6 3.6"/>"#,
             Icon::Panel => r#"<rect x="1.8" y="2.4" width="12.4" height="11.2" rx="1.4"/><path d="M10 2.4v11.2"/>"#,
+            Icon::Check => r#"<path d="M3.2 8.4l3 3 6.6-6.8"/>"#,
+            // Three quarters of a circle; `ui::spinner` turns it.
+            Icon::Spinner => r#"<path d="M8 2.2a5.8 5.8 0 1 1-5.8 5.8"/>"#,
+            Icon::Code => r#"<path d="M5.6 4.4L2.2 8l3.4 3.6M10.4 4.4L13.8 8l-3.4 3.6"/>"#,
         }
     }
 
@@ -93,7 +103,7 @@ impl Icon {
     }
 }
 
-const ALL: [Icon; 18] = [
+const ALL: [Icon; 21] = [
     Icon::Folder,
     Icon::FolderOpen,
     Icon::File,
@@ -112,6 +122,9 @@ const ALL: [Icon; 18] = [
     Icon::Shield,
     Icon::Search,
     Icon::Panel,
+    Icon::Check,
+    Icon::Spinner,
+    Icon::Code,
 ];
 
 pub struct Assets;

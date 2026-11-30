@@ -6,8 +6,8 @@
 use std::net::IpAddr;
 
 use gpui::{
-    div, prelude::*, px, AsyncWindowContext, Context, Entity, Focusable, FontWeight, ScrollHandle, SharedString, Subscription, Task,
-    WeakEntity, Window,
+    div, prelude::*, px, Animation, AnimationExt as _, AsyncWindowContext, Context, Entity, Focusable, FontWeight, ScrollHandle,
+    SharedString, Subscription, Task, WeakEntity, Window,
 };
 use rcd_core::agent::{Agent, AgentConfig, AgentEvent};
 use rcd_core::controller::{self, ConnectStatus, RemoteSession, SessionEvent};
@@ -19,11 +19,13 @@ use tokio::sync::mpsc;
 
 use crate::editor::Tab;
 use crate::icons::{icon, Icon};
+use crate::menus::{ToggleEditor, ToggleFiles};
 use crate::terminal_view::TerminalView;
 use crate::text_field::{TextField, TextFieldEvent};
 use crate::theme::{self, color};
 use crate::thread::ThreadItem;
 use crate::tree::Tree;
+use crate::ui::{enter, ENTER};
 
 pub enum UpdateState {
     None,
@@ -38,6 +40,8 @@ const UPDATE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(6 * 
 
 pub const MODELS: [&str; 3] = ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-4-5-20251001"];
 pub const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+/// `high`, what the proxy uses when no effort is sent.
+pub const DEFAULT_EFFORT: usize = 2;
 const HOST_LOG_LIMIT: usize = 500;
 
 pub enum ConnectState {
@@ -107,6 +111,9 @@ pub struct Workspace {
     pub effort_ix: usize,
     pub thread_scroll: ScrollHandle,
     pub update: UpdateState,
+    pub panels: crate::menus::Panels,
+    pub menu: Option<crate::menus::OpenMenu>,
+    pub menus: crate::menus::MenuState,
     _update_checks: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -141,7 +148,8 @@ impl Workspace {
             .effort
             .as_deref()
             .and_then(|e| EFFORTS.iter().position(|x| *x == e))
-            .unwrap_or(2);
+            .unwrap_or(DEFAULT_EFFORT);
+        let menus = crate::menus::MenuState::new(window, cx);
 
         let mut this = Self {
             rt,
@@ -161,6 +169,9 @@ impl Workspace {
             effort_ix,
             thread_scroll: ScrollHandle::new(),
             update: UpdateState::None,
+            panels: Default::default(),
+            menu: None,
+            menus,
             _update_checks: None,
             _subscriptions: subscriptions,
         };
@@ -580,16 +591,6 @@ impl Workspace {
         cx.notify();
     }
 
-    pub fn cycle_model(&mut self, cx: &mut Context<Self>) {
-        self.model_ix = (self.model_ix + 1) % MODELS.len();
-        cx.notify();
-    }
-
-    pub fn cycle_effort(&mut self, cx: &mut Context<Self>) {
-        self.effort_ix = (self.effort_ix + 1) % EFFORTS.len();
-        cx.notify();
-    }
-
     fn on_agent_event(&mut self, ev: AgentEvent, cx: &mut Context<Self>) {
         let mut open: Option<String> = None;
         let mut refresh_tree = false;
@@ -809,6 +810,7 @@ pub fn header_button(id: &'static str, glyph: Icon, label: impl Into<SharedStrin
         .rounded(px(4.))
         .text_color(color(theme::MUTED))
         .hover(|s| s.bg(color(theme::HOVER)).text_color(color(theme::TEXT)))
+        .active(|s| s.bg(color(theme::SELECTED)))
         .cursor_pointer()
         .child(icon(glyph, color(theme::MUTED)))
         .child(label.into())
@@ -827,7 +829,10 @@ pub fn button(id: &'static str, label: impl Into<SharedString>, primary: bool) -
         .font_weight(FontWeight::MEDIUM)
         .cursor_pointer()
         .when(primary, |d| {
-            d.bg(color(theme::ACCENT)).text_color(color(0x1b1d22)).hover(|s| s.opacity(0.9))
+            d.bg(color(theme::ACCENT))
+                .text_color(color(0x1b1d22))
+                .hover(|s| s.opacity(0.9))
+                .active(|s| s.opacity(0.75))
         })
         .when(!primary, |d| {
             d.bg(color(theme::BAR))
@@ -835,25 +840,42 @@ pub fn button(id: &'static str, label: impl Into<SharedString>, primary: bool) -
                 .border_color(color(theme::BORDER))
                 .text_color(color(theme::TEXT))
                 .hover(|s| s.bg(color(theme::HOVER)))
+                .active(|s| s.bg(color(theme::SELECTED)))
         })
         .child(label.into())
 }
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let divider = || div().w(px(1.)).h_full().flex_none().bg(color(theme::BORDER));
+        let (show_editor, show_files) = (self.panels.editor, self.panels.files);
         div()
             .relative()
             .flex()
             .size_full()
+            .key_context("Workspace")
+            .on_action(cx.listener(|this, _: &ToggleEditor, _, cx| this.toggle_editor(cx)))
+            .on_action(cx.listener(|this, _: &ToggleFiles, _, cx| this.toggle_files(cx)))
             .bg(color(theme::BG))
             .text_color(color(theme::TEXT))
             .font_family(theme::ui_font())
             .text_size(theme::UI_TEXT)
             .child(self.render_thread_pane(window, cx))
-            .child(div().w(px(1.)).h_full().flex_none().bg(color(theme::BORDER)))
-            .child(self.render_editor_pane(window, cx))
-            .child(div().w(px(1.)).h_full().flex_none().bg(color(theme::BORDER)))
-            .child(self.render_tree_pane(cx))
+            .when(show_editor, |d| {
+                let editor = div().flex().flex_1().min_w_0().h_full().child(self.render_editor_pane(window, cx));
+                d.child(divider())
+                    .child(enter(editor, ("editor-pane", self.panels.editor_shown), 0.))
+            })
+            .when(show_files, |d| {
+                // Slides in from the right edge: the pane keeps its width while its frame grows.
+                let tree = div().flex().flex_none().h_full().overflow_hidden().child(self.render_tree_pane(cx));
+                let tree = tree.with_animation(
+                    ("files-pane", self.panels.files_shown),
+                    Animation::new(ENTER).with_easing(gpui::ease_out_quint()),
+                    |d, t| d.w(theme::TREE_WIDTH * t),
+                );
+                d.child(divider()).child(tree)
+            })
             .when_some(self.incoming.as_ref(), |d, req| d.child(self.render_approval(req, cx)))
     }
 }
@@ -870,7 +892,7 @@ impl Workspace {
             .justify_center()
             .bg(gpui::hsla(0., 0., 0., 0.55))
             .occlude()
-            .child(
+            .child(enter(
                 div()
                     .w(px(460.))
                     .flex()
@@ -910,6 +932,8 @@ impl Workspace {
                             .child(button("reject", "Recusar", false).on_click(cx.listener(|this, _, _, cx| this.decide_incoming(false, cx))))
                             .child(button("accept", "Aceitar", true).on_click(cx.listener(|this, _, _, cx| this.decide_incoming(true, cx)))),
                     ),
-            )
+                ("approval", req.peer.port() as usize),
+                10.,
+            ))
     }
 }

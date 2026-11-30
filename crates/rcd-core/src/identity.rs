@@ -61,8 +61,12 @@ pub fn normalize_id(input: &str) -> String {
     input.chars().filter(|c| c.is_ascii_digit()).collect()
 }
 
+/// Read once: the UI shows it on every frame, and a hostname change mid-run is not worth a
+/// system call per frame.
 pub fn machine_name() -> String {
-    gethostname::gethostname().to_string_lossy().trim_end_matches(".local").to_string()
+    static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| gethostname::gethostname().to_string_lossy().trim_end_matches(".local").to_string())
+        .clone()
 }
 
 pub fn os_name() -> String {
