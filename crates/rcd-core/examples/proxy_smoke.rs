@@ -9,20 +9,31 @@
 use rcd_core::agent::{Agent, AgentConfig, AgentEvent};
 use rcd_core::controller;
 use rcd_core::host::{self, HostConfig, HostEvent};
+use rcd_core::identity::Identity;
+use rcd_core::net::{DhtMode, NetConfig, Node};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
-    let (_host, mut host_events) = host::start(HostConfig {
-        id: "482913075".into(),
-        name: "smoke-host".into(),
+    // Two nodes on this machine, found by LAN discovery on a spare port.
+    let dport = std::net::UdpSocket::bind("0.0.0.0:0")?.local_addr()?.port();
+    let net = |host| NetConfig {
         port: 0,
-        discovery_port: None,
-        root: dir.path().to_path_buf(),
-    });
-    let Some(HostEvent::Listening { port }) = host_events.recv().await else {
-        anyhow::bail!("host did not start")
+        stun_servers: vec![],
+        dht: DhtMode::Off,
+        port_mapping: false,
+        discovery_port: Some(dport),
+        host,
     };
+    let host_node = Node::start(Identity::generate(), net(true))?;
+    let controller_node = Node::start(Identity::generate(), net(false))?;
+    let (_host, mut host_events) = host::start(
+        HostConfig {
+            name: "smoke-host".into(),
+            root: dir.path().to_path_buf(),
+        },
+        host_node.clone(),
+    );
     tokio::spawn(async move {
         while let Some(ev) = host_events.recv().await {
             match ev {
@@ -34,7 +45,7 @@ async fn main() -> anyhow::Result<()> {
     });
 
     let (session, info, _events) =
-        controller::connect(([127, 0, 0, 1], port).into(), "482913075", |s| eprintln!("[controller] {s:?}")).await?;
+        controller::connect(&controller_node, &host_node.identity().id, |s| eprintln!("[controller] {s:?}")).await?;
     let mut config = AgentConfig::from_env();
     config.model = std::env::args().nth(1).unwrap_or_else(|| "claude-haiku-4-5-20251001".into());
     config.effort = None;

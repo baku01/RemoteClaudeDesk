@@ -5,15 +5,25 @@ use std::sync::OnceLock;
 use gpui::{px, rgb, Hsla, Pixels, SharedString};
 
 static CODE_FAMILY: OnceLock<SharedString> = OnceLock::new();
+static CAPTION_FAMILY: OnceLock<SharedString> = OnceLock::new();
 
-/// Picks the code font once at startup, from the fonts installed.
-pub fn init_code_family(installed: &[String]) {
-    let family = if installed.iter().any(|f| f == code_font()) {
-        code_font()
+/// Picks fonts once at startup, from the fonts installed.
+pub fn init_fonts(installed: &[String]) {
+    let has = |name: &str| installed.iter().any(|f| f == name);
+    let code = if has(code_font()) { code_font() } else { code_font_fallback() };
+    let _ = CODE_FAMILY.set(code.into());
+    // Windows 11 draws its caption buttons with Segoe Fluent Icons; Windows 10 only has the
+    // older Segoe MDL2 Assets, with the same code points.
+    let caption = if has("Segoe Fluent Icons") {
+        "Segoe Fluent Icons"
     } else {
-        code_font_fallback()
+        "Segoe MDL2 Assets"
     };
-    let _ = CODE_FAMILY.set(family.into());
+    let _ = CAPTION_FAMILY.set(caption.into());
+}
+
+pub fn caption_font() -> SharedString {
+    CAPTION_FAMILY.get().cloned().unwrap_or_else(|| "Segoe MDL2 Assets".into())
 }
 
 pub fn code_family() -> SharedString {
@@ -33,6 +43,7 @@ pub const SELECTED: u32 = 0x3d414b; // selected tree row
 pub const HOVER: u32 = 0x30333b;
 pub const HOVER_STRONG: u32 = 0x373b44; // hover over an already raised surface (popovers, active toggles)
 pub const ELEVATED: u32 = 0x2b2e35; // dialogs, input boxes
+pub const FOCUS_BORDER: u32 = 0x4d6f94; // the input that has the keyboard
 pub const ADDED_BG: u32 = 0x232e2a; // added lines in diffs
 pub const REMOVED_BG: u32 = 0x33272b;
 
@@ -58,6 +69,7 @@ pub const COMMENT: u32 = 0x6b7079;
 pub const PROPERTY: u32 = 0x74ade8;
 
 pub const BAR_HEIGHT: Pixels = px(30.);
+pub const TITLE_BAR_HEIGHT: Pixels = px(36.);
 pub const STATUS_HEIGHT: Pixels = px(30.);
 pub const TREE_WIDTH: Pixels = px(236.);
 pub const TREE_ROW: Pixels = px(22.);

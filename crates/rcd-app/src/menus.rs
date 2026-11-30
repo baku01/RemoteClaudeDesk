@@ -9,7 +9,7 @@ use gpui::{actions, div, prelude::*, px, Context, Entity, FocusHandle, KeyDownEv
 use crate::icons::{icon, Icon};
 use crate::text_field::{TextField, TextFieldEvent};
 use crate::theme::{self, color};
-use crate::ui::{enter, icon_button, menu_item, menu_title, popover, shortcut, tooltip};
+use crate::ui::{enter, menu_item, menu_title, popover};
 use crate::workspace::{ConnectState, Workspace, DEFAULT_EFFORT, EFFORTS, MODELS};
 
 actions!(remote_claude_desk, [ToggleEditor, ToggleFiles]);
@@ -94,26 +94,6 @@ impl Workspace {
         self.panels.files = !self.panels.files;
         self.panels.files_shown += self.panels.files as usize;
         cx.notify();
-    }
-
-    /// The two pane toggles, in the thread header, where they stay reachable whatever is hidden.
-    pub fn render_panel_toggles(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let (editor, files) = (self.panels.editor, self.panels.files);
-        let verb = |on: bool| if on { "Ocultar" } else { "Mostrar" };
-        div()
-            .flex()
-            .items_center()
-            .gap(px(2.))
-            .child(
-                icon_button("toggle-editor", Icon::Code, editor)
-                    .tooltip(tooltip(format!("{} editor  {}", verb(editor), shortcut("e"))))
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_editor(cx))),
-            )
-            .child(
-                icon_button("toggle-files", Icon::Panel, files)
-                    .tooltip(tooltip(format!("{} arquivos  {}", verb(files), shortcut("b"))))
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_files(cx))),
-            )
     }
 
     // ---------------------------------------------------------------------------------------

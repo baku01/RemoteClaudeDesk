@@ -1,16 +1,16 @@
 //! Wire protocol between the controller (the machine running Claude Code) and the host (the
 //! machine being accessed, which shows the ID and approves the connection).
 //!
-//! Plain TCP, one JSON message per frame, each frame prefixed by its length as a big-endian
-//! u32. There is no encryption yet: everything above `read_frame`/`write_frame` is independent
-//! of the transport, so an encrypted framing layer can replace these two functions later.
+//! One QUIC stream per session (encrypted and authenticated by `net`), carrying one JSON
+//! message per frame, each frame prefixed by its length as a big-endian u32.
 
 use anyhow::{bail, Context as _, Result};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub const PROTOCOL_VERSION: u32 = 1;
-/// TCP port the host listens on for sessions.
+/// 2: QUIC with device keys instead of plain TCP.
+pub const PROTOCOL_VERSION: u32 = 2;
+/// UDP port for sessions (QUIC) and NAT traversal; any free port if it is taken.
 pub const DEFAULT_PORT: u16 = 47800;
 /// UDP port the host answers LAN discovery on ("who has ID X?").
 pub const DISCOVERY_PORT: u16 = 47801;

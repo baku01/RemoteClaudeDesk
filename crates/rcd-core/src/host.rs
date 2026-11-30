@@ -3,21 +3,24 @@
 //!
 //! Nothing runs before the person on the host clicks "Aceitar": until then the only
 //! messages answered are `Hello` (with `Pending`) and the rejection.
+//!
+//! Connections arrive through `net::Node` (QUIC, already authenticated with the controller's
+//! key); this module only decides what happens on them.
 
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::{bail, Result};
-use tokio::net::{TcpListener, TcpStream};
+use anyhow::{anyhow, bail, Context as _, Result};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
+use crate::net::{self, Node, PathKind};
 use crate::protocol::{read_frame, write_frame, HostInfo, Message, PROTOCOL_VERSION};
 use crate::pty::Pty;
-use crate::{discovery, identity, tools};
+use crate::{identity, tools};
 
 /// How long a connection request waits for the host's user before it is rejected.
 pub const APPROVAL_TIMEOUT: Duration = Duration::from_secs(120);
@@ -25,21 +28,13 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone)]
 pub struct HostConfig {
-    pub id: String,
     pub name: String,
-    /// TCP port; 0 picks a free one (tests).
-    pub port: u16,
-    /// UDP port for LAN discovery; `None` disables it.
-    pub discovery_port: Option<u16>,
     /// Where relative paths and commands start.
     pub root: PathBuf,
 }
 
 #[derive(Debug)]
 pub enum HostEvent {
-    Listening {
-        port: u16,
-    },
     /// Someone asked to connect; the UI must call `accept` or `reject`.
     Incoming(ConnectionRequest),
     /// The pending request went away (controller gave up, or the approval timed out).
@@ -49,6 +44,7 @@ pub enum HostEvent {
     SessionStarted {
         client_name: String,
         peer: SocketAddr,
+        path: PathKind,
     },
     Activity(Activity),
     SessionEnded {
@@ -78,6 +74,10 @@ pub struct ConnectionRequest {
     pub client_name: String,
     pub client_os: String,
     pub peer: SocketAddr,
+    pub path: PathKind,
+    /// Must match the code on the controller's screen; a different one means someone is in
+    /// the middle.
+    pub code: String,
     decision: oneshot::Sender<bool>,
 }
 
@@ -112,12 +112,12 @@ impl Drop for HostHandle {
     }
 }
 
-/// Starts the host on the current Tokio runtime.
-pub fn start(config: HostConfig) -> (HostHandle, mpsc::UnboundedReceiver<HostEvent>) {
+/// Starts serving `node`'s incoming connections on the current Tokio runtime.
+pub fn start(config: HostConfig, node: Node) -> (HostHandle, mpsc::UnboundedReceiver<HostEvent>) {
     let (events, events_rx) = mpsc::unbounded_channel();
     let (commands, commands_rx) = mpsc::unbounded_channel();
     let task = tokio::spawn(async move {
-        if let Err(e) = run(config, events.clone(), commands_rx).await {
+        if let Err(e) = run(config, node, events.clone(), commands_rx).await {
             let _ = events.send(HostEvent::Error(format!("{e:#}")));
         }
     });
@@ -132,24 +132,41 @@ impl Drop for AbortOnDrop {
     }
 }
 
+/// An accepted QUIC connection and its one stream, after the handshake.
+struct Peer {
+    conn: quinn::Connection,
+    send: quinn::SendStream,
+    recv: quinn::RecvStream,
+    key: [u8; 32],
+}
+
+impl Peer {
+    async fn accept(incoming: quinn::Incoming) -> Result<Self> {
+        let conn = tokio::time::timeout(HELLO_TIMEOUT, incoming)
+            .await
+            .context("handshake timed out")??;
+        let key = net::tls::peer_key(&conn).context("the controller presented no key")?;
+        let (send, recv) = tokio::time::timeout(HELLO_TIMEOUT, conn.accept_bi()).await.context("no stream")??;
+        Ok(Self { conn, send, recv, key })
+    }
+
+    /// Lets the last messages reach the controller before the connection goes away (dropping
+    /// a QUIC connection discards unsent data).
+    async fn finish(mut self) {
+        let _ = self.send.finish();
+        let _ = tokio::time::timeout(Duration::from_secs(2), self.conn.closed()).await;
+    }
+}
+
 async fn run(
     config: HostConfig,
+    node: Node,
     events: mpsc::UnboundedSender<HostEvent>,
     mut commands: mpsc::UnboundedReceiver<HostCommand>,
 ) -> Result<()> {
-    let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, config.port)).await?;
-    let port = listener.local_addr()?.port();
-    let _discovery = config.discovery_port.map(|dport| {
-        let (id, events) = (config.id.clone(), events.clone());
-        AbortOnDrop(tokio::spawn(async move {
-            if let Err(e) = discovery::respond(id, port, dport).await {
-                let _ = events.send(HostEvent::Error(format!(
-                    "LAN discovery is off (UDP {dport}: {e}); others can still connect by address"
-                )));
-            }
-        }))
-    });
-    let _ = events.send(HostEvent::Listening { port });
+    let mut incoming = node.take_incoming().ok_or_else(|| anyhow!("the host is already running"))?;
+    let id = node.identity().id.clone();
+    let host_key = node.identity().public_key();
 
     let activity_ids = Arc::new(AtomicU64::new(1));
     // The connection being approved or in session, and how to end it.
@@ -158,21 +175,26 @@ async fn run(
 
     loop {
         tokio::select! {
-            accepted = listener.accept() => {
-                let (stream, peer) = accepted?;
-                let _ = stream.set_nodelay(true);
+            next = incoming.recv() => {
+                let Some(next) = next else { return Ok(()) };
                 let mut is_busy = busy.lock().unwrap();
                 if *is_busy {
                     drop(is_busy);
-                    tokio::spawn(refuse(stream, "o computador remoto já está em outra sessão".into()));
+                    tokio::spawn(refuse(next, "o computador remoto já está em outra sessão".into()));
                     continue;
                 }
                 *is_busy = true;
                 drop(is_busy);
                 let (end_tx, end_rx) = mpsc::unbounded_channel();
-                let (config, events, ids, busy) = (config.clone(), events.clone(), activity_ids.clone(), busy.clone());
+                let (config, events, ids, busy, id) =
+                    (config.clone(), events.clone(), activity_ids.clone(), busy.clone(), id.clone());
                 let task = tokio::spawn(async move {
-                    if let Err(e) = handle_connection(stream, peer, &config, &events, end_rx, ids).await {
+                    let peer = next.remote_address();
+                    let result = match Peer::accept(next).await {
+                        Ok(p) => handle_connection(p, &id, host_key, &config, &events, end_rx, ids).await,
+                        Err(e) => Err(e),
+                    };
+                    if let Err(e) = result {
                         let _ = events.send(HostEvent::Error(format!("{peer}: {e:#}")));
                     }
                     *busy.lock().unwrap() = false;
@@ -191,23 +213,47 @@ async fn run(
     }
 }
 
-async fn refuse(mut stream: TcpStream, reason: String) {
+async fn refuse(incoming: quinn::Incoming, reason: String) {
+    let Ok(mut peer) = Peer::accept(incoming).await else { return };
     let _ = tokio::time::timeout(HELLO_TIMEOUT, async {
-        let _ = read_frame(&mut stream).await;
-        let _ = write_frame(&mut stream, &Message::Rejected { reason }).await;
+        let _ = read_frame(&mut peer.recv).await;
+        let _ = write_frame(&mut peer.send, &Message::Rejected { reason }).await;
     })
     .await;
+    peer.finish().await;
 }
 
 async fn handle_connection(
-    stream: TcpStream,
-    peer: SocketAddr,
+    peer: Peer,
+    id: &str,
+    host_key: [u8; 32],
+    config: &HostConfig,
+    events: &mpsc::UnboundedSender<HostEvent>,
+    end: mpsc::UnboundedReceiver<()>,
+    activity_ids: Arc<AtomicU64>,
+) -> Result<()> {
+    let Peer { conn, send, recv, key } = peer;
+    let result = session(&conn, send, recv, key, id, host_key, config, events, end, activity_ids).await;
+    // The streams are finished (dropped); give the last messages time to arrive.
+    let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn session(
+    conn: &quinn::Connection,
+    mut wr: quinn::SendStream,
+    mut rd: quinn::RecvStream,
+    controller_key: [u8; 32],
+    id: &str,
+    host_key: [u8; 32],
     config: &HostConfig,
     events: &mpsc::UnboundedSender<HostEvent>,
     mut end: mpsc::UnboundedReceiver<()>,
     activity_ids: Arc<AtomicU64>,
 ) -> Result<()> {
-    let (mut rd, mut wr) = stream.into_split();
+    let peer = conn.remote_address();
+    let path = PathKind::of(peer, false);
     let hello = match tokio::time::timeout(HELLO_TIMEOUT, read_frame(&mut rd)).await {
         Ok(Ok(Some(m))) => m,
         Ok(Ok(None)) => return Ok(()),
@@ -225,7 +271,7 @@ async fn handle_connection(
     };
     let refusal = if version != PROTOCOL_VERSION {
         Some(format!("versão de protocolo incompatível ({version}, host usa {PROTOCOL_VERSION})"))
-    } else if identity::normalize_id(&target_id) != config.id {
+    } else if identity::normalize_id(&target_id) != id {
         Some("o ID não corresponde a este computador".to_string())
     } else {
         None
@@ -241,6 +287,8 @@ async fn handle_connection(
         client_name: client_name.clone(),
         client_os,
         peer,
+        path,
+        code: identity::verification_code(&host_key, &controller_key),
         decision: decision_tx,
     }));
     let accepted = tokio::select! {
@@ -269,14 +317,14 @@ async fn handle_connection(
     }
 
     let host = HostInfo {
-        id: config.id.clone(),
+        id: id.to_string(),
         name: config.name.clone(),
         os: identity::os_name(),
         root: config.root.display().to_string(),
         shell: tools::shell_name(),
     };
     write_frame(&mut wr, &Message::Accepted { host }).await?;
-    let _ = events.send(HostEvent::SessionStarted { client_name, peer });
+    let _ = events.send(HostEvent::SessionStarted { client_name, peer, path });
 
     // From here on, responses and terminal output are written by one task, in order.
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Message>();

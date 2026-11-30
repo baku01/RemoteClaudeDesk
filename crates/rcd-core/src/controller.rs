@@ -1,30 +1,32 @@
-//! The controller side: connects to a host by ID, waits for its user to accept, then
-//! multiplexes tool calls (request/response by id) and the interactive terminal over the one
-//! connection.
+//! The controller side: connects to a host by ID (see `net`), waits for its user to accept,
+//! then multiplexes tool calls (request/response by id) and the interactive terminal over one
+//! QUIC stream.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
-use anyhow::{anyhow, bail, Context as _, Result};
-use tokio::net::TcpStream;
+use anyhow::{anyhow, bail, Result};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::protocol::{read_frame, write_frame, HostInfo, Message, Op, DISCOVERY_PORT, PROTOCOL_VERSION};
+use crate::identity;
+use crate::net::{Node, PathKind, Progress};
+use crate::protocol::{read_frame, write_frame, HostInfo, Message, Op, PROTOCOL_VERSION};
 use crate::tools::Outcome;
-use crate::{discovery, identity};
-
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Progress while connecting, for the UI.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ConnectStatus {
     Searching,
+    Found {
+        lan: bool,
+    },
     Connecting(SocketAddr),
-    WaitingForApproval,
+    /// The host shows the approval dialog with the same `code`.
+    WaitingForApproval {
+        code: String,
+    },
 }
 
 /// What the host sends outside of request/response.
@@ -35,32 +37,24 @@ pub enum SessionEvent {
     Closed(String),
 }
 
-/// Where to find the host: by ID on the LAN, or at an address typed by hand.
-pub async fn locate(id: &str, address: Option<&str>) -> Result<SocketAddr> {
-    match address.map(str::trim).filter(|a| !a.is_empty()) {
-        Some(addr) => discovery::resolve_address(addr).await,
-        None => discovery::discover(id, DISCOVERY_PORT, DISCOVERY_TIMEOUT).await?.ok_or_else(|| {
-            anyhow!(
-                "nenhum computador com o ID {} respondeu na rede local; informe o endereço",
-                identity::format_id(id)
-            )
-        }),
-    }
-}
-
-/// Connects and waits until the host's user decides. Dropping the future cancels the request.
+/// Finds the host by ID, connects directly and waits until its user decides. Dropping the
+/// future cancels the request.
 pub async fn connect(
-    addr: SocketAddr,
+    node: &Node,
     target_id: &str,
     on_status: impl Fn(ConnectStatus),
 ) -> Result<(RemoteSession, HostInfo, mpsc::UnboundedReceiver<SessionEvent>)> {
-    on_status(ConnectStatus::Connecting(addr));
-    let stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
-        .await
-        .map_err(|_| anyhow!("{addr} não respondeu"))?
-        .with_context(|| format!("não foi possível conectar a {addr}"))?;
-    let _ = stream.set_nodelay(true);
-    let (mut rd, mut wr) = stream.into_split();
+    let connected = node
+        .connect(target_id, |p| {
+            on_status(match p {
+                Progress::Searching => ConnectStatus::Searching,
+                Progress::Found { lan } => ConnectStatus::Found { lan },
+                Progress::Connecting(addr) => ConnectStatus::Connecting(addr),
+            })
+        })
+        .await?;
+    let code = identity::verification_code(&connected.host_key, &node.identity().public_key());
+    let (mut wr, mut rd) = connected.conn.open_bi().await.map_err(|e| anyhow!("conexão perdida: {e}"))?;
     write_frame(
         &mut wr,
         &Message::Hello {
@@ -74,8 +68,11 @@ pub async fn connect(
 
     let host = loop {
         match read_frame(&mut rd).await? {
-            Some(Message::Pending) => on_status(ConnectStatus::WaitingForApproval),
-            Some(Message::Accepted { host }) => break host,
+            Some(Message::Pending) => on_status(ConnectStatus::WaitingForApproval { code: code.clone() }),
+            Some(Message::Accepted { host }) => {
+                identity::known_hosts::remember(target_id, &connected.host_key);
+                break host;
+            }
             Some(Message::Rejected { reason }) => bail!("conexão recusada: {reason}"),
             Some(other) => bail!("resposta inesperada do host: {other:?}"),
             None => bail!("o host fechou a conexão"),
@@ -124,6 +121,10 @@ pub async fn connect(
             out: out_tx,
             pending,
             next_id: AtomicU64::new(1),
+            path: connected.path,
+            code,
+            conn: connected.conn,
+            _endpoint: connected.endpoint,
         }),
     };
     Ok((session, host, events_rx))
@@ -136,6 +137,17 @@ struct Inner {
     out: mpsc::UnboundedSender<Message>,
     pending: Pending,
     next_id: AtomicU64,
+    path: PathKind,
+    code: String,
+    conn: quinn::Connection,
+    /// Keeps the birthday-paradox socket's endpoint (if that is the path) alive.
+    _endpoint: Option<quinn::Endpoint>,
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        self.conn.close(0u32.into(), b"bye");
+    }
 }
 
 /// An accepted session. Cheap to clone; the connection closes when the last clone drops.
@@ -145,6 +157,16 @@ pub struct RemoteSession {
 }
 
 impl RemoteSession {
+    /// How the session's packets travel (LAN, IPv6, IPv4...).
+    pub fn path(&self) -> PathKind {
+        self.inner.path
+    }
+
+    /// The verification code both screens showed while connecting.
+    pub fn code(&self) -> &str {
+        &self.inner.code
+    }
+
     /// Runs `op` on the host.
     pub async fn call(&self, op: Op) -> Result<Outcome> {
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);

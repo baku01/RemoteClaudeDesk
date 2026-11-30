@@ -1,48 +1,121 @@
-//! Host and controller over real TCP on localhost, and the agent loop against a fake proxy that
-//! speaks the Anthropic Messages SSE format.
+//! Host and controller as two real `net::Node`s on this machine (QUIC over UDP), found by LAN
+//! discovery or through a local DHT, and the agent loop against a fake proxy that speaks the
+//! Anthropic Messages SSE format.
 
+use std::sync::Mutex;
 use std::time::Duration;
 
 use rcd_core::agent::{Agent, AgentConfig, AgentEvent};
-use rcd_core::controller::{self, ConnectStatus, SessionEvent};
+use rcd_core::controller::{self, ConnectStatus, RemoteSession, SessionEvent};
 use rcd_core::host::{self, HostConfig, HostEvent};
-use rcd_core::protocol::Op;
+use rcd_core::identity::{self, Identity};
+use rcd_core::net::{self, rendezvous::Rendezvous, DhtMode, NetConfig, Node};
+use rcd_core::protocol::{HostInfo, Op};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 
-const ID: &str = "482913075";
-
 /// Every step is bounded, so a regression fails with the step's name instead of hanging.
 async fn step<T>(name: &str, fut: impl std::future::Future<Output = T>) -> T {
-    tokio::time::timeout(Duration::from_secs(10), fut)
+    tokio::time::timeout(Duration::from_secs(40), fut)
         .await
         .unwrap_or_else(|_| panic!("step timed out: {name}"))
 }
 
-async fn start_host(root: &std::path::Path) -> (host::HostHandle, mpsc::UnboundedReceiver<HostEvent>, u16) {
-    let (handle, mut events) = host::start(HostConfig {
-        id: ID.into(),
-        name: "test-host".into(),
-        port: 0,
-        discovery_port: None,
-        root: root.to_path_buf(),
+/// Pinned host keys (`known_hosts.json`) go to a scratch directory, not the user's.
+fn isolate_config() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let dir = std::env::temp_dir().join(format!("rcd-e2e-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::env::set_var("RCD_CONFIG_DIR", dir);
     });
-    let port = match events.recv().await {
-        Some(HostEvent::Listening { port }) => port,
-        other => panic!("unexpected {other:?}"),
-    };
-    (handle, events, port)
 }
 
-/// Accepts (or rejects) the next connection request, like a click in the dialog.
-fn decide(mut events: mpsc::UnboundedReceiver<HostEvent>, accept: bool) -> mpsc::UnboundedReceiver<HostEvent> {
+fn free_udp_port() -> u16 {
+    std::net::UdpSocket::bind("0.0.0.0:0").unwrap().local_addr().unwrap().port()
+}
+
+fn config(host: bool, discovery_port: Option<u16>, dht: DhtMode, stun_servers: Vec<String>) -> NetConfig {
+    NetConfig {
+        port: 0,
+        stun_servers,
+        dht,
+        port_mapping: false,
+        discovery_port,
+        host,
+    }
+}
+
+struct Pair {
+    host_node: Node,
+    controller: Node,
+    host: host::HostHandle,
+}
+
+impl Pair {
+    fn id(&self) -> String {
+        self.host_node.identity().id.clone()
+    }
+}
+
+fn start_host(root: &std::path::Path, net: NetConfig) -> (Node, host::HostHandle, mpsc::UnboundedReceiver<HostEvent>) {
+    let node = Node::start(Identity::generate(), net).unwrap();
+    let (handle, events) = host::start(
+        HostConfig {
+            name: "test-host".into(),
+            root: root.to_path_buf(),
+        },
+        node.clone(),
+    );
+    (node, handle, events)
+}
+
+/// Both on the "local network": found by broadcast discovery, no DHT.
+fn lan_pair(root: &std::path::Path) -> (Pair, mpsc::UnboundedReceiver<HostEvent>) {
+    isolate_config();
+    let dport = free_udp_port();
+    let (host_node, host, events) = start_host(root, config(true, Some(dport), DhtMode::Off, vec![]));
+    let controller = Node::start(Identity::generate(), config(false, Some(dport), DhtMode::Off, vec![])).unwrap();
+    (
+        Pair {
+            host_node,
+            controller,
+            host,
+        },
+        events,
+    )
+}
+
+/// A stand-in STUN server: answers with the address each request came from.
+async fn fake_stun() -> String {
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = socket.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 512];
+        while let Ok((n, from)) = socket.recv_from(&mut buf).await {
+            if let Some(txid) = net::stun::parse_binding_request(&buf[..n]) {
+                let _ = socket.send_to(&net::stun::binding_response(&txid, from), from).await;
+            }
+        }
+    });
+    addr
+}
+
+/// Accepts (or rejects) the next connection request, like a click in the dialog, and reports
+/// the verification code it showed.
+fn decide(
+    mut events: mpsc::UnboundedReceiver<HostEvent>,
+    accept: bool,
+) -> (mpsc::UnboundedReceiver<HostEvent>, mpsc::UnboundedReceiver<String>) {
     let (tx, rx) = mpsc::unbounded_channel();
+    let (code_tx, code_rx) = mpsc::unbounded_channel();
     tokio::spawn(async move {
         while let Some(ev) = events.recv().await {
             match ev {
                 HostEvent::Incoming(req) => {
-                    assert_eq!(req.client_name, rcd_core::identity::machine_name());
+                    assert_eq!(req.client_name, identity::machine_name());
+                    let _ = code_tx.send(req.code.clone());
                     if accept {
                         req.accept()
                     } else {
@@ -55,47 +128,82 @@ fn decide(mut events: mpsc::UnboundedReceiver<HostEvent>, accept: bool) -> mpsc:
             }
         }
     });
-    rx
+    (rx, code_rx)
+}
+
+type Statuses = Mutex<Vec<ConnectStatus>>;
+
+async fn connect(
+    pair_controller: &Node,
+    id: &str,
+    statuses: &Statuses,
+) -> anyhow::Result<(RemoteSession, HostInfo, mpsc::UnboundedReceiver<SessionEvent>)> {
+    controller::connect(pair_controller, id, |s| statuses.lock().unwrap().push(s)).await
+}
+
+fn shown_code(statuses: &Statuses) -> Option<String> {
+    statuses.lock().unwrap().iter().find_map(|s| match s {
+        ConnectStatus::WaitingForApproval { code } => Some(code.clone()),
+        _ => None,
+    })
 }
 
 #[tokio::test]
 async fn rejected_connection_runs_nothing() {
     let dir = tempfile::tempdir().unwrap();
-    let (_host, events, port) = start_host(dir.path()).await;
-    let _rest = decide(events, false);
-    let statuses = std::sync::Mutex::new(Vec::new());
-    let err = controller::connect(([127, 0, 0, 1], port).into(), ID, |s| statuses.lock().unwrap().push(s))
+    let (pair, events) = lan_pair(dir.path());
+    let (_rest, mut codes) = decide(events, false);
+    let statuses = Statuses::default();
+    let err = step("connect", connect(&pair.controller, &pair.host_node.identity().id, &statuses))
         .await
         .err()
         .expect("must be rejected");
     assert!(err.to_string().contains("recusou"), "{err}");
-    assert!(statuses.lock().unwrap().contains(&ConnectStatus::WaitingForApproval));
+    // Both screens showed the same code.
+    let host_code = codes.recv().await.unwrap();
+    assert_eq!(shown_code(&statuses), Some(host_code));
 }
 
 #[tokio::test]
-async fn wrong_id_is_refused_before_asking() {
+async fn unknown_id_is_not_found() {
     let dir = tempfile::tempdir().unwrap();
-    let (_host, mut events, port) = start_host(dir.path()).await;
-    let err = controller::connect(([127, 0, 0, 1], port).into(), "111111111", |_| {})
+    let (pair, _events) = lan_pair(dir.path());
+    let nobody = Identity::generate().id;
+    let err = step("connect", connect(&pair.controller, &nobody, &Statuses::default()))
         .await
         .err()
         .unwrap();
-    assert!(err.to_string().contains("ID"), "{err}");
-    assert!(
-        tokio::time::timeout(Duration::from_millis(200), events.recv()).await.is_err(),
-        "no dialog for a wrong ID"
-    );
+    assert!(err.to_string().contains("rede local"), "{err}");
 }
 
 #[tokio::test]
-async fn accepted_session_runs_tools_terminal_and_can_be_ended() {
+async fn a_different_key_for_a_known_id_is_refused() {
     let dir = tempfile::tempdir().unwrap();
-    let (host, events, port) = start_host(dir.path()).await;
-    let mut events = decide(events, true);
-    let (session, info, mut session_events) = step("connect", controller::connect(([127, 0, 0, 1], port).into(), ID, |_| {}))
+    let (pair, events) = lan_pair(dir.path());
+    // As if an earlier session had pinned another key for this ID.
+    identity::known_hosts::remember(&pair.id(), &Identity::generate().public_key());
+    let (mut events, _codes) = decide(events, true);
+    let err = step("connect", connect(&pair.controller, &pair.id(), &Statuses::default()))
         .await
+        .err()
         .unwrap();
-    assert_eq!(info.root, dir.path().display().to_string());
+    assert!(err.to_string().contains("chave"), "{err}");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), events.recv()).await.is_err(),
+        "the host never got to ask"
+    );
+}
+
+async fn exercise_session(
+    pair: Pair,
+    dir: &std::path::Path,
+    session: RemoteSession,
+    info: HostInfo,
+    mut session_events: mpsc::UnboundedReceiver<SessionEvent>,
+    mut events: mpsc::UnboundedReceiver<HostEvent>,
+) {
+    assert_eq!(info.root, dir.display().to_string());
+    assert_eq!(info.id, pair.id());
     assert!(matches!(
         step("session started", events.recv()).await,
         Some(HostEvent::SessionStarted { .. })
@@ -111,7 +219,7 @@ async fn accepted_session_runs_tools_terminal_and_can_be_ended() {
     .await
     .unwrap();
     assert!(w.ok, "{}", w.output);
-    assert_eq!(std::fs::read_to_string(dir.path().join("hello.txt")).unwrap(), "oi\n");
+    assert_eq!(std::fs::read_to_string(dir.join("hello.txt")).unwrap(), "oi\n");
     let cmd = if cfg!(windows) { "Get-Content hello.txt" } else { "cat hello.txt" };
     let b = step(
         "bash",
@@ -152,7 +260,7 @@ async fn accepted_session_runs_tools_terminal_and_can_be_ended() {
     assert_eq!(found, Ok(true), "terminal output: {seen:?}");
 
     // The host's user ends the session: the controller is told why, and calls fail.
-    host.end_session();
+    pair.host.end_session();
     let closed = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             match session_events.recv().await {
@@ -166,6 +274,116 @@ async fn accepted_session_runs_tools_terminal_and_can_be_ended() {
     .unwrap();
     assert!(closed.contains("encerrou"), "{closed}");
     assert!(step("call after close", session.call(Op::List { path: ".".into() })).await.is_err());
+}
+
+#[tokio::test]
+async fn lan_session_runs_tools_terminal_and_can_be_ended() {
+    let dir = tempfile::tempdir().unwrap();
+    let (pair, events) = lan_pair(dir.path());
+    let (events, mut codes) = decide(events, true);
+    let statuses = Statuses::default();
+    let (session, info, session_events) = step("connect", connect(&pair.controller, &pair.id(), &statuses)).await.unwrap();
+    assert_eq!(session.path(), net::PathKind::Lan);
+    assert!(statuses.lock().unwrap().contains(&ConnectStatus::Found { lan: true }));
+    assert_eq!(Some(codes.recv().await.unwrap()), shown_code(&statuses));
+    assert_eq!(session.code(), shown_code(&statuses).unwrap());
+    exercise_session(pair, dir.path(), session, info, session_events, events).await;
+}
+
+/// No broadcast discovery: the controller only has the ID, finds the host's record on a DHT
+/// (a local testnet here, the BitTorrent DHT in the app), knocks, and both punch towards the
+/// addresses STUN reported.
+#[tokio::test]
+async fn internet_session_found_through_the_dht() {
+    isolate_config();
+    let testnet = tokio::task::spawn_blocking(|| mainline::Testnet::builder(10).build().unwrap())
+        .await
+        .unwrap();
+    let bootstrap = testnet.bootstrap.clone();
+    let stun = vec![fake_stun().await];
+    let dir = tempfile::tempdir().unwrap();
+    let (host_node, host, events) = start_host(dir.path(), config(true, None, DhtMode::Bootstrap(bootstrap.clone()), stun.clone()));
+    let controller = Node::start(
+        Identity::generate(),
+        config(false, None, DhtMode::Bootstrap(bootstrap.clone()), stun),
+    )
+    .unwrap();
+
+    // The host is findable once its record is on the DHT.
+    let mut status = host_node.status();
+    step("host published", status.wait_for(|s| s.published)).await.unwrap();
+    let published = status.borrow().clone();
+    assert!(published.refreshed && published.public_v4.is_some(), "{published:?}");
+
+    let pair = Pair {
+        host_node,
+        controller,
+        host,
+    };
+    let (events, mut codes) = decide(events, true);
+    let statuses = Statuses::default();
+    let (session, info, session_events) = step("connect", connect(&pair.controller, &pair.id(), &statuses)).await.unwrap();
+    assert!(statuses.lock().unwrap().contains(&ConnectStatus::Found { lan: false }));
+    assert_eq!(Some(codes.recv().await.unwrap()), shown_code(&statuses));
+
+    // The controller's knock is on the DHT, signed with its key.
+    let observer = Rendezvous::start(Some(&bootstrap)).unwrap();
+    // Publishing runs on its own and takes a moment; the session does not wait for it.
+    let knock = step("knock", async {
+        loop {
+            if let Some(k) = observer.find_knock(&pair.id()).await {
+                return k;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    })
+    .await;
+    assert_eq!(knock.public_key(), Some(pair.controller.identity().public_key()));
+    assert!(knock.nonce.is_some());
+
+    exercise_session(pair, dir.path(), session, info, session_events, events).await;
+    drop(testnet);
+}
+
+/// The host's half of hole punching: when a knock shows up on the DHT, the host starts sending
+/// probes to the addresses in it (which is what opens the host's NAT for the controller).
+#[tokio::test]
+async fn host_punches_towards_a_knock() {
+    isolate_config();
+    let testnet = tokio::task::spawn_blocking(|| mainline::Testnet::builder(10).build().unwrap())
+        .await
+        .unwrap();
+    let bootstrap = testnet.bootstrap.clone();
+    let dir = tempfile::tempdir().unwrap();
+    let (host_node, _host, _events) = start_host(dir.path(), config(true, None, DhtMode::Bootstrap(bootstrap.clone()), vec![]));
+
+    // A "controller" that is only a UDP socket, knocking by hand.
+    let listener = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let knocker = Identity::generate();
+    let nonce = [0x5au8; 16];
+    let mut knock = net::rendezvous::Record::new(&knocker, net::NatKind::Easy, None, vec![listener.local_addr().unwrap()]);
+    knock.nonce = Some(nonce.iter().map(|b| format!("{b:02x}")).collect());
+    let rv = Rendezvous::start(Some(&bootstrap)).unwrap();
+    step(
+        "knock",
+        rv.publish(
+            &host_node.identity().id,
+            net::rendezvous::KNOCK_SALT,
+            knock.encode(&knocker).unwrap(),
+        ),
+    )
+    .await
+    .unwrap();
+
+    let mut buf = [0u8; 64];
+    let (n, from) = step("probe from the host", listener.recv_from(&mut buf)).await.unwrap();
+    assert_eq!(net::wire::decode(&buf[..n]), Some((net::wire::PROBE, nonce)));
+    assert_eq!(
+        from.port(),
+        host_node.port(),
+        "sent from the session socket, whose NAT mapping matters"
+    );
+    drop(testnet);
 }
 
 /// A fake proxy: answers each /v1/messages with the next scripted SSE reply and records the
@@ -218,9 +436,11 @@ fn sse(events: &[Value]) -> String {
 async fn agent_runs_claude_tool_calls_on_the_remote_host() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("notes.txt"), "linha um\nlinha dois\n").unwrap();
-    let (_host, events, port) = start_host(dir.path()).await;
+    let (pair, events) = lan_pair(dir.path());
     let _events = decide(events, true);
-    let (session, info, _session_events) = controller::connect(([127, 0, 0, 1], port).into(), ID, |_| {}).await.unwrap();
+    let (session, info, _session_events) = step("connect", connect(&pair.controller, &pair.id(), &Statuses::default()))
+        .await
+        .unwrap();
 
     let tool_round = sse(&[
         json!({"type": "message_start", "message": {"id": "m1", "role": "assistant", "content": []}}),

@@ -26,5 +26,18 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }
 
+# Direct connections by ID (see `net`): QUIC over one UDP socket, TLS with raw Ed25519 keys,
+# the BitTorrent Mainline DHT as the meeting point, and router port mapping. `ring` is the
+# crypto provider: it ships prebuilt assembly for Windows, so CI needs no NASM or CMake.
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging"] }
+mainline = "8"
+igd-next = { version = "0.18", default-features = false, features = ["aio_tokio"] }
+crab_nat = "0.8"
+# The router's address, which NAT-PMP and PCP talk to.
+netdev = { version = "0.48", default-features = false, features = ["gateway"] }
+ed25519-dalek = "3"
+socket2 = { version = "0.6", features = ["all"] }
+
 [dev-dependencies]
 tempfile = "3"

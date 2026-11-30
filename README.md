@@ -16,15 +16,19 @@ flowchart TB
     subgraph Remota["Máquina remota (host)"]
         HOST["RemoteClaudeDesk"] --> FS["Arquivos, comandos e shell"]
     end
-    APP -->|"TCP direto, porta 47800"| HOST
+    APP <-->|"QUIC direto e criptografado (UDP 47800)"| HOST
+    APP -.->|"só endereços"| DHT["DHT pública do BitTorrent"]
+    HOST -.->|"só endereços"| DHT
 ```
 
-1. **Host** (a máquina acessada) mostra um ID de 9 dígitos, gerado uma vez e guardado na pasta de
-   configuração do usuário, e escuta na porta TCP 47800.
-2. **Controlador** digita o ID. Na rede local o app encontra o host sozinho (broadcast UDP na porta
-   47801); fora dela, informe também o endereço (`203.0.113.7` ou `host:porta`).
-3. O host mostra **Aceitar / Recusar** com o nome e o IP de quem pede. Nada roda antes do aceite, e
-   um ID errado é recusado sem perguntar nada.
+1. **Host** (a máquina acessada) mostra um ID de 9 dígitos. O ID vem de uma chave Ed25519 gerada uma
+   vez e guardada na pasta de configuração do usuário, então só quem tem a chave responde por ele.
+2. **Controlador** digita só o ID, sem endereço, e o app procura em todos os caminhos ao mesmo tempo:
+   rede local, IPv6 direto, *hole punching* IPv4 (os dois descobrem o endereço público por STUN e se
+   encontram na DHT), porta aberta no roteador (UPnP, PCP, NAT-PMP) e, se um dos NATs for simétrico,
+   o "paradoxo do aniversário". Fica o primeiro caminho que responder.
+3. O host mostra **Aceitar / Recusar** com o nome de quem pede, o tipo de caminho e um **código de
+   verificação**, que aparece igual na tela do controlador. Nada roda antes do aceite.
 4. Aceito, o controlador vira o *harness* do proxy do Claude Code: o Claude roda na sua máquina, com
    o seu login, e cada ferramenta que ele chama (`read`, `write`, `edit`, `bash`, `list`) executa no
    host. O host vê tudo ao vivo no registro de atividade e pode **encerrar a sessão** a qualquer
@@ -35,16 +39,23 @@ de resultados do proxy funcionam. Quando o proxy comprime um resultado, ele guar
 `~/.claude-code-proxy/originals/` **na sua máquina**, e um `read` nesse caminho é atendido
 localmente.
 
-> **Sem criptografia por enquanto.** O tráfego entre as máquinas é TCP puro (frames JSON). Use em
-> redes confiáveis ou por uma VPN. O protocolo isola o enquadramento (`protocol::read_frame` e
-> `write_frame`) para que uma camada criptografada entre depois sem mudar o resto.
+**Sem relay.** Os dados da sessão só andam diretamente entre os dois computadores, por QUIC (TLS 1.3
+com as chaves dos dois aparelhos). A DHT e os servidores STUN só veem uns poucos bytes de endereços.
+O custo disso: quando os **dois** lados estão atrás de NAT simétrico, ou numa rede que bloqueia UDP,
+não existe caminho direto, e o app diz isso em vez de conectar. O indicador na barra de status mostra
+o tipo de rede deste computador.
+
+**Contra falsificação:** o controlador só aceita a chave que corresponde ao ID digitado e lembra a
+chave de cada host já acessado (`known_hosts.json`); uma chave diferente para o mesmo ID é recusada.
 
 ## Requisitos
 
 - Na máquina que controla: o proxy do Claude Code (`PluginClaudeCodeHarness`, `npm start`) em
   `http://127.0.0.1:8788`, com o `claude` instalado e autenticado.
-- Na máquina remota: só o RemoteClaudeDesk aberto. Permita a porta 47800 no firewall se o sistema
-  perguntar.
+- Na máquina remota: só o RemoteClaudeDesk aberto.
+- **Permissões**, pedidas ao abrir o app (o que faltar aparece na tela inicial, com o botão que
+  resolve): no macOS, Rede Local e as pastas Mesa, Documentos e Transferências; no Windows, a regra
+  de entrada no firewall (pede confirmação de administrador).
 
 ## Instalação
 
@@ -69,7 +80,7 @@ verificação.
 | `RCD_PROXY_TOKEN` | nenhum | Chave, se o proxy definir `CLAUDE_PROXY_TOKEN` |
 | `RCD_MODEL` | `claude-opus-5-5` | Modelo inicial (também trocável na barra de status) |
 | `RCD_EFFORT` | `high` | Esforço inicial: `low` a `max` |
-| `RCD_PORT` | `47800` | Porta TCP do host |
+| `RCD_PORT` | `47800` | Porta UDP do app (se estiver ocupada, usa qualquer uma livre) |
 | `RCD_ROOT` | pasta do usuário | Diretório de trabalho do host |
 | `RCD_CONFIG_DIR` | pasta de configuração do sistema | Onde fica o ID (`identity.json`) |
 | `RCD_NO_UPDATE` | — | Desliga a atualização automática |
@@ -82,8 +93,9 @@ cargo run -p rcd-core --example proxy_smoke              # ponta a ponta contra 
 cargo run -p rcd-app                                     # o app
 ```
 
-- `crates/rcd-core`: tudo o que não é janela, testado sem GPUI: protocolo, ID, descoberta na
-  rede local, host (aceite, ferramentas, PTY), controlador, loop do agente e atualizador.
+- `crates/rcd-core`: tudo o que não é janela, testado sem GPUI: protocolo, ID, rede (`net`:
+  STUN, DHT, hole punching, mapeamento de porta, QUIC), descoberta na rede local, host (aceite,
+  ferramentas, PTY), controlador, loop do agente, permissões e atualizador.
 - `crates/rcd-app`: a interface em GPUI (thread, editor, árvore, terminal e diálogo de aceite).
 
 No macOS, o build usa a feature `runtime_shaders` do GPUI e precisa só das Command Line Tools.

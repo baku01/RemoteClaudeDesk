@@ -3,18 +3,17 @@
 //! the bridge between the Tokio side (host, session, agent) and GPUI; `thread`, `editor` and
 //! `tree` render the panes.
 
-use std::net::IpAddr;
-
 use gpui::{
-    div, prelude::*, px, Animation, AnimationExt as _, AsyncWindowContext, Context, Entity, Focusable, FontWeight, ScrollHandle,
-    SharedString, Subscription, Task, WeakEntity, Window,
+    div, prelude::*, px, Animation, AnimationExt as _, AsyncWindowContext, Context, Entity, Focusable, FontWeight, SharedString,
+    Subscription, Task, WeakEntity, Window,
 };
 use rcd_core::agent::{Agent, AgentConfig, AgentEvent};
 use rcd_core::controller::{self, ConnectStatus, RemoteSession, SessionEvent};
 use rcd_core::host::{self, Activity, ConnectionRequest, HostConfig, HostEvent, HostHandle};
+use rcd_core::identity::{self, Identity};
+use rcd_core::net::{NetConfig, NetStatus, Node, PathKind};
 use rcd_core::protocol::{HostInfo, Op, DEFAULT_PORT, DISCOVERY_PORT};
 use rcd_core::tools::Outcome;
-use rcd_core::{discovery, identity};
 use tokio::sync::mpsc;
 
 use crate::editor::Tab;
@@ -23,7 +22,7 @@ use crate::menus::{ToggleEditor, ToggleFiles};
 use crate::terminal_view::TerminalView;
 use crate::text_field::{TextField, TextFieldEvent};
 use crate::theme::{self, color};
-use crate::thread::ThreadItem;
+use crate::thread::{Thread, ThreadItem};
 use crate::tree::Tree;
 use crate::ui::{enter, ENTER};
 
@@ -63,8 +62,7 @@ pub struct Remote {
     pub info: HostInfo,
     agent: mpsc::UnboundedSender<AgentCommand>,
     pub running: bool,
-    pub thread: Vec<ThreadItem>,
-    pub title: String,
+    pub thread: Thread,
     pub tree: Tree,
     pub tabs: Vec<Tab>,
     pub active_tab: Option<usize>,
@@ -85,6 +83,7 @@ enum AgentCommand {
 /// Everything the Tokio side reports to the window.
 enum Update {
     Host(HostEvent),
+    Net(NetStatus),
     Agent(AgentEvent),
     TurnDone(Option<String>),
     Session(SessionEvent),
@@ -93,10 +92,16 @@ enum Update {
 pub struct Workspace {
     pub rt: tokio::runtime::Handle,
     pub my_id: String,
-    /// Listening for others; dropping it stops the host.
+    identity: Identity,
+    /// This computer on the network (one UDP socket for everything). `None` if it could not
+    /// start; `host_error` says why.
+    node: Option<Node>,
+    /// What the node knows about this network, for the status bar.
+    pub net: NetStatus,
+    /// What the system still has to allow (shown on the home screen).
+    pub permission_issues: Vec<rcd_core::permissions::Issue>,
+    /// Serving others; dropping it stops the host.
     host: Option<HostHandle>,
-    pub host_port: Option<u16>,
-    pub host_addrs: Vec<IpAddr>,
     pub incoming: Option<ConnectionRequest>,
     /// Who is controlling this machine right now.
     pub hosting: Option<String>,
@@ -104,12 +109,16 @@ pub struct Workspace {
     pub host_error: Option<String>,
 
     pub id_field: Entity<TextField>,
-    pub addr_field: Entity<TextField>,
     pub composer: Entity<TextField>,
     pub connect: ConnectState,
     pub model_ix: usize,
     pub effort_ix: usize,
-    pub thread_scroll: ScrollHandle,
+    /// Where the Claude Code proxy listens, read once.
+    pub proxy_url: String,
+    pub id_copied: bool,
+    pub _id_copied_reset: Option<Task<()>>,
+    /// A left press on the title bar that a mouse move turns into a window drag (macOS).
+    pub title_bar_pressed: bool,
     pub update: UpdateState,
     pub panels: crate::menus::Panels,
     pub menu: Option<crate::menus::OpenMenu>,
@@ -121,15 +130,9 @@ pub struct Workspace {
 impl Workspace {
     pub fn new(rt: tokio::runtime::Handle, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let id_field = cx.new(|cx| TextField::new("ID de 9 dígitos", false, cx).mono());
-        let addr_field = cx.new(|cx| TextField::new("opcional, fora da rede local: 203.0.113.7", false, cx));
         let composer = cx.new(|cx| TextField::new("Peça algo ao Claude na máquina remota…", true, cx));
         let subscriptions = vec![
             cx.subscribe_in(&id_field, window, |this, _, ev, window, cx| {
-                if matches!(ev, TextFieldEvent::Submit) {
-                    this.start_connect(window, cx)
-                }
-            }),
-            cx.subscribe_in(&addr_field, window, |this, _, ev, window, cx| {
                 if matches!(ev, TextFieldEvent::Submit) {
                     this.start_connect(window, cx)
                 }
@@ -141,7 +144,9 @@ impl Workspace {
             }),
         ];
 
-        let my_id = identity::load_or_create_id().unwrap_or_else(|_| identity::generate_id());
+        // Without a writable config directory the ID still works, but changes on every start.
+        let identity = identity::load_or_create().unwrap_or_else(|_| Identity::generate());
+        let my_id = identity.id.clone();
         let config = AgentConfig::from_env();
         let model_ix = MODELS.iter().position(|m| *m == config.model).unwrap_or(0);
         let effort_ix = config
@@ -154,20 +159,24 @@ impl Workspace {
         let mut this = Self {
             rt,
             my_id,
+            identity,
+            node: None,
+            net: NetStatus::default(),
+            permission_issues: Vec::new(),
             host: None,
-            host_port: None,
-            host_addrs: discovery::local_addresses(),
             incoming: None,
             hosting: None,
             host_log: Vec::new(),
             host_error: None,
             id_field,
-            addr_field,
             composer,
             connect: ConnectState::Idle { error: None },
             model_ix,
             effort_ix,
-            thread_scroll: ScrollHandle::new(),
+            proxy_url: config.base_url.clone(),
+            id_copied: false,
+            _id_copied_reset: None,
+            title_bar_pressed: false,
             update: UpdateState::None,
             panels: Default::default(),
             menu: None,
@@ -176,6 +185,7 @@ impl Workspace {
             _subscriptions: subscriptions,
         };
         this.start_host(window, cx);
+        this.check_permissions(None, cx);
         this.start_update_checks(cx);
         this.id_field.update(cx, |f, _| f.focus(window));
         this
@@ -197,8 +207,11 @@ impl Workspace {
     }
 
     fn apply(&mut self, update: Update, window: &mut Window, cx: &mut Context<Self>) {
+        // Terminal output only concerns the terminal view, which redraws itself.
+        let terminal_only = matches!(update, Update::Session(SessionEvent::PtyOutput(_) | SessionEvent::PtyExit(_)));
         match update {
             Update::Host(ev) => self.on_host_event(ev, window),
+            Update::Net(status) => self.net = status,
             Update::Agent(ev) => self.on_agent_event(ev, cx),
             Update::TurnDone(error) => {
                 if let ConnectState::Connected(remote) = &mut self.connect {
@@ -211,8 +224,9 @@ impl Workspace {
             }
             Update::Session(ev) => self.on_session_event(ev, cx),
         }
-        self.thread_scroll.scroll_to_bottom();
-        cx.notify();
+        if !terminal_only {
+            cx.notify();
+        }
     }
 
     // ---------------------------------------------------------------------------------------
@@ -220,6 +234,29 @@ impl Workspace {
 
     /// Release builds look for a newer release shortly after start and then every few hours.
     /// Development builds (`cargo run`) never replace themselves; `RCD_NO_UPDATE=1` turns it off.
+    /// Asks the system for what the app needs (prompts appear now, not mid-session), after
+    /// running `action` if given, and lists what is still missing. Off the UI thread: the
+    /// system prompts block until answered.
+    pub fn check_permissions(&mut self, action: Option<rcd_core::permissions::Action>, cx: &mut Context<Self>) {
+        let rt = self.rt.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            let issues = rt
+                .spawn_blocking(move || {
+                    if let Some(action) = action {
+                        let _ = rcd_core::permissions::run(action);
+                    }
+                    rcd_core::permissions::request_at_startup()
+                })
+                .await
+                .unwrap_or_default();
+            let _ = this.update(cx, |this, cx| {
+                this.permission_issues = issues;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn start_update_checks(&mut self, cx: &mut Context<Self>) {
         if cfg!(debug_assertions) || std::env::var_os("RCD_NO_UPDATE").is_some() {
             return;
@@ -286,17 +323,23 @@ impl Workspace {
     // Host side: this machine, which others access by its ID
 
     fn start_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let root = directories_home();
-        let config = HostConfig {
-            id: self.my_id.clone(),
-            name: identity::machine_name(),
-            port: std::env::var("RCD_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(DEFAULT_PORT),
-            discovery_port: Some(DISCOVERY_PORT),
-            root,
-        };
+        let port = std::env::var("RCD_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(DEFAULT_PORT);
         let _guard = self.rt.enter();
-        let (handle, mut events) = host::start(config);
+        let node = match Node::start(self.identity.clone(), NetConfig::public(port, DISCOVERY_PORT)) {
+            Ok(node) => node,
+            Err(e) => {
+                self.host_error = Some(format!("A rede não pôde iniciar: {e:#}"));
+                return;
+            }
+        };
+        let config = HostConfig {
+            name: identity::machine_name(),
+            root: directories_home(),
+        };
+        let (handle, mut events) = host::start(config, node.clone());
+        let mut status = node.status();
         let (tx, rx) = mpsc::unbounded_channel();
+        let net_tx = tx.clone();
         self.rt.spawn(async move {
             while let Some(ev) = events.recv().await {
                 if tx.send(Update::Host(ev)).is_err() {
@@ -304,13 +347,21 @@ impl Workspace {
                 }
             }
         });
+        self.rt.spawn(async move {
+            loop {
+                let current = status.borrow_and_update().clone();
+                if net_tx.send(Update::Net(current)).is_err() || status.changed().await.is_err() {
+                    break;
+                }
+            }
+        });
         self.pump(rx, window, cx);
         self.host = Some(handle);
+        self.node = Some(node);
     }
 
     fn on_host_event(&mut self, ev: HostEvent, window: &mut Window) {
         match ev {
-            HostEvent::Listening { port } => self.host_port = Some(port),
             HostEvent::Incoming(req) => {
                 // A newer request replaces an unanswered one, which is refused.
                 if let Some(old) = self.incoming.replace(req) {
@@ -322,9 +373,9 @@ impl Workspace {
                 self.incoming = None;
                 self.log_host(reason);
             }
-            HostEvent::SessionStarted { client_name, peer } => {
-                self.hosting = Some(format!("{client_name} ({})", peer.ip()));
-                self.log_host(format!("{client_name} conectou de {}", peer.ip()));
+            HostEvent::SessionStarted { client_name, peer, path } => {
+                self.hosting = Some(format!("{client_name} ({})", path.label()));
+                self.log_host(format!("{client_name} conectou de {} ({})", peer.ip().to_canonical(), path.label()));
             }
             HostEvent::Activity(a) => {
                 if let Some(existing) = self.host_log.iter_mut().rev().find(|x| x.id == a.id) {
@@ -394,21 +445,32 @@ impl Workspace {
             cx.notify();
             return;
         }
-        let address = self.addr_field.read(cx).text().trim().to_string();
+        let Some(node) = self.node.clone() else {
+            self.connect = ConnectState::Idle {
+                error: self
+                    .host_error
+                    .clone()
+                    .or_else(|| Some("A rede deste computador não iniciou.".into())),
+            };
+            cx.notify();
+            return;
+        };
         let (status_tx, mut status_rx) = mpsc::unbounded_channel::<String>();
         let target = id.clone();
         let connecting = self.rt.spawn(async move {
-            let _ = status_tx.send(if address.is_empty() {
-                "Procurando na rede local…".into()
-            } else {
-                format!("Resolvendo {address}…")
-            });
-            let addr = controller::locate(&target, Some(&address)).await?;
-            controller::connect(addr, &target, |s| {
+            controller::connect(&node, &target, |s| {
                 let _ = status_tx.send(match s {
-                    ConnectStatus::Searching => "Procurando na rede local…".into(),
-                    ConnectStatus::Connecting(a) => format!("Conectando a {a}…"),
-                    ConnectStatus::WaitingForApproval => "Aguardando o usuário remoto aceitar…".into(),
+                    ConnectStatus::Searching => {
+                        format!("Procurando {} na rede local e na internet…", identity::format_id(&target))
+                    }
+                    ConnectStatus::Found { lan: true } => "Encontrado na rede local. Conectando…".into(),
+                    ConnectStatus::Found { lan: false } => "Encontrado pela internet. Abrindo caminho direto…".into(),
+                    ConnectStatus::Connecting(addr) => {
+                        format!("Caminho aberto ({}). Conectando com segurança…", PathKind::of(addr, false).label())
+                    }
+                    ConnectStatus::WaitingForApproval { code } => {
+                        format!("Aguardando a outra pessoa aceitar. Código de verificação: {code}. Ele deve ser o mesmo na tela dela.")
+                    }
                 });
             })
             .await
@@ -487,15 +549,13 @@ impl Workspace {
         self.rt.spawn(agent_loop(Agent::new(config, &info), session.clone(), agent_rx, tx));
         self.pump(rx, window, cx);
 
-        let title = format!("{} · {}", info.name, identity::format_id(&info.id));
         let mut remote = Box::new(Remote {
             session,
             tree: Tree::new(info.root.clone(), info.os == "Windows"),
             info,
             agent: agent_tx,
             running: false,
-            thread: Vec::new(),
-            title,
+            thread: Thread::default(),
             tabs: Vec::new(),
             active_tab: None,
             terminal: None,
@@ -570,6 +630,7 @@ impl Workspace {
             return;
         }
         remote.thread.push(ThreadItem::User(text.clone()));
+        remote.thread.scroll_to_end();
         remote.running = true;
         let _ = remote.agent.send(AgentCommand::Prompt {
             text,
@@ -578,7 +639,6 @@ impl Workspace {
         });
         self.composer.update(cx, |f, cx| f.set_text("", cx));
         self.composer.update(cx, |f, _| f.focus(window));
-        self.thread_scroll.scroll_to_bottom();
         cx.notify();
     }
 
@@ -596,8 +656,15 @@ impl Workspace {
         let mut refresh_tree = false;
         let Some(remote) = self.remote_mut() else { return };
         match ev {
-            AgentEvent::TextDelta(text) => match remote.thread.last_mut() {
-                Some(ThreadItem::Assistant(s)) => s.push_str(&text),
+            AgentEvent::TextDelta(text) => match remote.thread.last() {
+                Some(ThreadItem::Assistant(_)) => {
+                    let last = remote.thread.len() - 1;
+                    remote.thread.update(last, |item| {
+                        if let ThreadItem::Assistant(s) = item {
+                            s.push_str(&text);
+                        }
+                    });
+                }
                 _ => remote.thread.push(ThreadItem::Assistant(text)),
             },
             AgentEvent::Thinking => {}
@@ -618,31 +685,32 @@ impl Workspace {
                 });
             }
             AgentEvent::ToolFinished { id, ok, output } => {
-                if let Some(ThreadItem::Tool {
-                    name,
-                    input,
-                    state,
-                    output: out,
-                    ..
-                }) = remote
-                    .thread
-                    .iter_mut()
-                    .rev()
-                    .find(|t| matches!(t, ThreadItem::Tool { id: i, .. } if *i == id))
-                {
-                    *state = if ok {
-                        crate::thread::ToolState::Done
-                    } else {
-                        crate::thread::ToolState::Failed
-                    };
-                    *out = output;
-                    if ok && (name == "edit" || name == "write") {
-                        open = input["path"].as_str().map(String::from);
-                        refresh_tree = true;
-                    }
-                    if name == "bash" {
-                        refresh_tree = true;
-                    }
+                let found = remote.thread.rposition(|t| matches!(t, ThreadItem::Tool { id: i, .. } if *i == id));
+                if let Some(ix) = found {
+                    remote.thread.update(ix, |item| {
+                        if let ThreadItem::Tool {
+                            name,
+                            input,
+                            state,
+                            output: out,
+                            ..
+                        } = item
+                        {
+                            *state = if ok {
+                                crate::thread::ToolState::Done
+                            } else {
+                                crate::thread::ToolState::Failed
+                            };
+                            *out = output;
+                            if ok && (name == "edit" || name == "write") {
+                                open = input["path"].as_str().map(String::from);
+                                refresh_tree = true;
+                            }
+                            if name == "bash" {
+                                refresh_tree = true;
+                            }
+                        }
+                    });
                 }
             }
         }
@@ -816,7 +884,7 @@ pub fn header_button(id: &'static str, glyph: Icon, label: impl Into<SharedStrin
         .child(label.into())
 }
 
-pub fn button(id: &'static str, label: impl Into<SharedString>, primary: bool) -> gpui::Stateful<gpui::Div> {
+pub fn button(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>, primary: bool) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
         .flex()
@@ -847,11 +915,18 @@ pub fn button(id: &'static str, label: impl Into<SharedString>, primary: bool) -
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let divider = || div().w(px(1.)).h_full().flex_none().bg(color(theme::BORDER));
-        let (show_editor, show_files) = (self.panels.editor, self.panels.files);
+        let title_bar = self.render_title_bar(window, cx);
+        let body = if self.remote().is_some() {
+            self.render_session(window, cx).into_any_element()
+        } else {
+            // Nothing remote to show yet: no empty editor or file tree, just the home screen.
+            self.render_home(window, cx).into_any_element()
+        };
+        let status_bar = self.render_status_bar(cx);
         div()
             .relative()
             .flex()
+            .flex_col()
             .size_full()
             .key_context("Workspace")
             .on_action(cx.listener(|this, _: &ToggleEditor, _, cx| this.toggle_editor(cx)))
@@ -860,6 +935,22 @@ impl Render for Workspace {
             .text_color(color(theme::TEXT))
             .font_family(theme::ui_font())
             .text_size(theme::UI_TEXT)
+            .child(title_bar)
+            .child(body)
+            .child(status_bar)
+            .when_some(self.incoming.as_ref(), |d, req| d.child(self.render_approval(req, cx)))
+    }
+}
+
+impl Workspace {
+    /// A session: the conversation, then the remote files (editor and tree) when shown.
+    fn render_session(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let divider = || div().w(px(1.)).h_full().flex_none().bg(color(theme::BORDER));
+        let (show_editor, show_files) = (self.panels.editor, self.panels.files);
+        div()
+            .flex()
+            .flex_1()
+            .min_h_0()
             .child(self.render_thread_pane(window, cx))
             .when(show_editor, |d| {
                 let editor = div().flex().flex_1().min_w_0().h_full().child(self.render_editor_pane(window, cx));
@@ -876,11 +967,8 @@ impl Render for Workspace {
                 );
                 d.child(divider()).child(tree)
             })
-            .when_some(self.incoming.as_ref(), |d, req| d.child(self.render_approval(req, cx)))
     }
-}
 
-impl Workspace {
     fn render_approval(&self, req: &ConnectionRequest, cx: &mut Context<Self>) -> impl IntoElement {
         let root = directories_home().display().to_string();
         div()
@@ -916,8 +1004,37 @@ impl Workspace {
                         "{} ({}, {}) quer acessar este computador.",
                         req.client_name,
                         req.client_os,
-                        req.peer.ip()
+                        req.path.label()
                     )))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.))
+                            .px(px(12.))
+                            .py(px(10.))
+                            .rounded(px(8.))
+                            .bg(color(theme::BG))
+                            .border_1()
+                            .border_color(color(theme::BORDER))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .line_height(px(17.))
+                                    .text_color(color(theme::MUTED))
+                                    .child("Código de verificação. Só aceite se for o mesmo que aparece na tela da outra pessoa."),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .font_family(theme::code_family())
+                                    .text_size(px(20.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(color(theme::TEXT_BRIGHT))
+                                    .child(req.code.clone()),
+                            ),
+                    )
                     .child(div().text_size(px(13.)).line_height(px(19.)).text_color(color(theme::MUTED)).child(format!(
                         "Se aceitar, o Claude, rodando na máquina de {}, poderá ler e editar arquivos e executar comandos como seu usuário, a partir de {root}. \
                          Tudo aparece no registro de atividade, e você pode encerrar a sessão a qualquer momento.",

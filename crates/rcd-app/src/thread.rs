@@ -1,17 +1,15 @@
 //! The left pane: Claude's thread when connected, the home screen (this machine's ID, its
 //! activity, and the connect form) otherwise, with Delta's header and status bar.
 
-use gpui::{div, prelude::*, px, AnyElement, Context, FontWeight, Hsla, SharedString, StyledText, Window};
-use rcd_core::host::ActivityState;
+use gpui::{div, list, prelude::*, px, AnyElement, Context, Focusable, Hsla, ListAlignment, ListOffset, ListState, StyledText, Window};
 use rcd_core::identity;
 use serde_json::Value;
 
 use crate::highlight::{highlight_text, Lang};
 use crate::icons::{icon, Icon};
-use crate::menus::Menu;
 use crate::theme::{self, color};
-use crate::ui::{enter, popover_above, spinner, status_item, tooltip};
-use crate::workspace::{bar, button, header_button, ConnectState, UpdateState, Workspace, EFFORTS, MODELS};
+use crate::ui::{spinner, tooltip};
+use crate::workspace::Workspace;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToolState {
@@ -38,309 +36,68 @@ pub enum ThreadItem {
 
 const PREVIEW_LINES: usize = 14;
 
-impl Workspace {
-    pub fn render_thread_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .child(self.render_thread_header(cx))
-            .child(match &self.connect {
-                ConnectState::Connected(_) => self.render_thread(window, cx).into_any_element(),
-                _ => self.render_home(cx).into_any_element(),
-            })
-            .child(self.render_status_bar(cx))
+/// The conversation and the list that shows it. Every change goes through here, so the list
+/// re-measures exactly the items that changed, and only the visible ones are ever laid out:
+/// a frame costs the same with ten messages or a thousand.
+pub struct Thread {
+    items: Vec<ThreadItem>,
+    list: ListState,
+}
+
+impl Default for Thread {
+    fn default() -> Self {
+        // Bottom: a chat log. While scrolled to the end it stays pinned to the newest item;
+        // scrolled up, it stays put.
+        Self {
+            items: Vec::new(),
+            list: ListState::new(0, ListAlignment::Bottom, px(800.)),
+        }
+    }
+}
+
+impl Thread {
+    pub fn last(&self) -> Option<&ThreadItem> {
+        self.items.last()
     }
 
-    fn render_thread_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let title: SharedString = match &self.connect {
-            ConnectState::Connected(r) => r.title.clone().into(),
-            ConnectState::Connecting { .. } => "Conectando…".into(),
-            ConnectState::Idle { .. } => "RemoteClaudeDesk".into(),
-        };
-        let connected = matches!(self.connect, ConnectState::Connected(_));
-        bar()
-            // Room for the macOS traffic lights, which sit inside this bar.
-            .pl(px(if cfg!(target_os = "macos") { 78. } else { 10. }))
-            .pr(px(8.))
-            .gap(px(8.))
-            .child(div().flex_1().min_w_0().truncate().text_color(color(theme::TEXT)).child(title))
-            .when(connected, |d| {
-                d.child(
-                    header_button("open-terminal", Icon::Terminal, "Terminal")
-                        .on_click(cx.listener(|this, _, window, cx| this.open_terminal(window, cx))),
-                )
-                .child(header_button("disconnect", Icon::Unplug, "Desconectar").on_click(cx.listener(|this, _, _, cx| this.disconnect(cx))))
-            })
-            .child(self.render_panel_toggles(cx))
+    pub fn push(&mut self, item: ThreadItem) {
+        let ix = self.items.len();
+        self.items.push(item);
+        self.list.splice(ix..ix, 1);
     }
 
-    fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let (machine, state): (String, String) = match &self.connect {
-            ConnectState::Connected(r) if r.closed.is_some() => (r.info.name.clone(), "Encerrada".into()),
-            ConnectState::Connected(r) if r.running => (r.info.name.clone(), "Executando".into()),
-            ConnectState::Connected(r) => (r.info.name.clone(), "Pronto".into()),
-            ConnectState::Connecting { .. } => (identity::machine_name(), "Conectando".into()),
-            ConnectState::Idle { .. } => (identity::machine_name(), "Desconectado".into()),
-        };
-        let running = self.remote().is_some_and(|r| r.running);
-        div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .h(theme::STATUS_HEIGHT)
-            .px(px(10.))
-            .gap(px(10.))
-            .bg(color(theme::BG))
-            .border_t_1()
-            .border_color(color(theme::BORDER))
-            .text_size(theme::UI_SMALL)
-            .text_color(color(theme::MUTED))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(5.))
-                    .child(icon(Icon::Monitor, color(theme::MUTED)).size(px(13.)))
-                    .child(div().text_color(color(theme::TEXT)).child(machine)),
-            )
-            .child(div().text_color(color(theme::DIM)).child(state))
-            .when_some(self.hosting.as_ref(), |d, who| {
-                d.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(4.))
-                        .text_color(color(theme::YELLOW))
-                        .child(icon(Icon::Shield, color(theme::YELLOW)).size(px(13.)))
-                        .child(format!("{who} acessando este computador")),
-                )
-            })
-            .child(div().flex_1())
-            .child(self.render_update_status(cx))
-            .when(running, |d| d.child(spinner("running", px(13.), theme::ACCENT)))
-            .child(self.render_menu_trigger(Menu::Effort, Icon::Bulb, EFFORTS[self.effort_ix], "Esforço de raciocínio", cx))
-            .child(self.render_menu_trigger(Menu::Model, Icon::Sparkle, MODELS[self.model_ix], "Modelo", cx))
-            .child(
-                // Only live while Claude works; otherwise a dim, inert glyph.
-                div()
-                    .id("stop")
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .justify_center()
-                    .size(px(22.))
-                    .rounded(px(5.))
-                    .when(running, |d| {
-                        d.cursor_pointer()
-                            .hover(|s| s.bg(color(theme::HOVER)))
-                            .active(|s| s.bg(color(theme::SELECTED)))
-                            .tooltip(tooltip("Parar o Claude"))
-                            .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
-                    })
-                    .child(icon(Icon::Stop, color(if running { theme::RED } else { theme::DIM })).size(px(13.))),
-            )
-    }
-
-    /// A status bar control that opens `kind`'s menu above it.
-    fn render_menu_trigger(
-        &self,
-        kind: Menu,
-        glyph: Icon,
-        value: &'static str,
-        hint: &'static str,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let open = self.menu.as_ref().is_some_and(|m| m.kind == kind);
-        let id = match kind {
-            Menu::Model => "model",
-            Menu::Effort => "effort",
-        };
-        div()
-            .relative()
-            .child(
-                status_item(id, open)
-                    .child(icon(glyph, color(if open { theme::TEXT } else { theme::MUTED })).size(px(13.)))
-                    .child(value)
-                    .child(icon(Icon::ChevronDown, color(theme::DIM)).size(px(11.)))
-                    .when(!open, |d| d.tooltip(tooltip(hint)))
-                    .on_click(cx.listener(move |this, _, window, cx| this.toggle_menu(kind, window, cx))),
-            )
-            .when_some(self.render_menu(kind, cx), |d, menu| d.child(popover_above(menu, true)))
-    }
-
-    fn render_update_status(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let item = |id: &'static str, text: String, c: u32| {
-            status_item(id, false)
-                .text_color(color(c))
-                .child(icon(Icon::Refresh, color(c)).size(px(13.)))
-                .child(text)
-        };
-        match &self.update {
-            UpdateState::None => div().into_any_element(),
-            UpdateState::Available(r) => item("update", format!("Atualizar para v{}", r.version), theme::ACCENT)
-                .tooltip(tooltip("Baixar e instalar a nova versão"))
-                .on_click(cx.listener(|this, _, _, cx| this.install_update(cx)))
-                .into_any_element(),
-            UpdateState::Installing(v) => div()
-                .flex()
-                .items_center()
-                .gap(px(4.))
-                .child(spinner("update-spinner", px(13.), theme::MUTED))
-                .child(format!("Baixando v{v}…"))
-                .into_any_element(),
-            UpdateState::Ready(v) => item("update", format!("Reiniciar para usar v{v}"), theme::GREEN)
-                .on_click(cx.listener(|this, _, _, cx| this.restart_for_update(cx)))
-                .into_any_element(),
-            UpdateState::Failed(e) => item("update", format!("Falha na atualização: {e}"), theme::RED)
-                .max_w(px(320.))
-                .truncate()
-                .into_any_element(),
+    /// Changes an item in place (streamed text, a tool's result) and has it measured again.
+    pub fn update(&mut self, ix: usize, f: impl FnOnce(&mut ThreadItem)) {
+        if let Some(item) = self.items.get_mut(ix) {
+            f(item);
+            self.list.splice(ix..ix + 1, 1);
         }
     }
 
-    // ---------------------------------------------------------------------------------------
-    // Home: this machine's ID and the connect form
-
-    fn render_home(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let addresses = if self.host_addrs.is_empty() {
-            "sem rede".to_string()
-        } else {
-            self.host_addrs.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(", ")
-        };
-        let port = self.host_port.map_or("—".into(), |p| p.to_string());
-        let (connect_status, connect_error, connecting) = match &self.connect {
-            ConnectState::Connecting { status, .. } => (Some(status.clone()), None, true),
-            ConnectState::Idle { error } => (None, error.clone(), false),
-            ConnectState::Connected(_) => (None, None, false),
-        };
-
-        div().id("home").flex_1().min_h_0().overflow_y_scroll().child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(18.))
-                .p(px(24.))
-                .max_w(px(640.))
-                // This machine
-                .child(
-                    card()
-                        .child(section_title("Este computador"))
-                        .child(div().text_size(px(12.)).text_color(color(theme::MUTED)).child("Seu ID"))
-                        .child(
-                            div()
-                                .font_family(theme::code_family())
-                                .text_size(px(30.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(color(theme::TEXT_BRIGHT))
-                                .child(identity::format_id(&self.my_id)),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(color(theme::MUTED))
-                                .child(format!("Endereços: {addresses} · porta {port}")),
-                        )
-                        .child(match &self.hosting {
-                            Some(who) => div()
-                                .flex()
-                                .items_center()
-                                .gap(px(10.))
-                                .child(dot(theme::YELLOW))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .text_color(color(theme::TEXT))
-                                        .child(format!("{who} está acessando este computador")),
-                                )
-                                .child(
-                                    button("end-hosting", "Encerrar sessão", false)
-                                        .on_click(cx.listener(|this, _, _, cx| this.end_hosting(cx))),
-                                )
-                                .into_any_element(),
-                            None => div()
-                                .flex()
-                                .items_center()
-                                .gap(px(8.))
-                                .child(dot(theme::GREEN))
-                                .child(
-                                    div()
-                                        .text_color(color(theme::MUTED))
-                                        .child("Aguardando conexões. Cada pedido precisa da sua aprovação."),
-                                )
-                                .into_any_element(),
-                        })
-                        .when_some(self.host_error.as_ref(), |d, e| {
-                            d.child(div().text_size(px(12.)).text_color(color(theme::RED)).child(e.clone()))
-                        }),
-                )
-                // Accessing another machine
-                .child(
-                    card()
-                        .child(section_title("Acessar outro computador"))
-                        .child(field("ID remoto", self.id_field.clone().into_any_element()))
-                        .child(field("Endereço", self.addr_field.clone().into_any_element()))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(10.))
-                                .child(if connecting {
-                                    button("cancel-connect", "Cancelar", false)
-                                        .on_click(cx.listener(|this, _, _, cx| this.cancel_connect(cx)))
-                                        .into_any_element()
-                                } else {
-                                    button("connect", "Conectar", true)
-                                        .on_click(cx.listener(|this, _, window, cx| this.start_connect(window, cx)))
-                                        .into_any_element()
-                                })
-                                .when_some(connect_status, |d, s| d.child(div().text_color(color(theme::MUTED)).child(s)))
-                                .when_some(connect_error, |d, e| d.child(div().flex_1().text_color(color(theme::RED)).child(e))),
-                        )
-                        .child(div().text_size(px(12.)).text_color(color(theme::DIM)).child(format!(
-                            "O Claude roda nesta máquina pelo proxy local ({}) e executa as ferramentas no computador remoto.",
-                            rcd_core::agent::AgentConfig::from_env().base_url
-                        ))),
-                )
-                // What others did on this machine
-                .when(!self.host_log.is_empty(), |d| {
-                    d.child(
-                        card()
-                            .child(section_title("Atividade neste computador"))
-                            .children(self.host_log.iter().rev().take(200).map(|a| {
-                                let (mark, c) = match a.state {
-                                    ActivityState::Running => ("…", theme::ACCENT),
-                                    ActivityState::Done => ("✓", theme::GREEN),
-                                    ActivityState::Failed => ("✕", theme::RED),
-                                    ActivityState::Info => ("•", theme::DIM),
-                                };
-                                div()
-                                    .flex()
-                                    .gap(px(8.))
-                                    .text_size(px(12.))
-                                    .child(div().w(px(12.)).text_color(color(c)).child(mark))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .truncate()
-                                            .font_family(theme::code_family())
-                                            .text_color(color(theme::TEXT))
-                                            .child(a.text.clone()),
-                                    )
-                            })),
-                    )
-                }),
-        )
+    /// The last item matching `pred`.
+    pub fn rposition(&self, pred: impl Fn(&ThreadItem) -> bool) -> Option<usize> {
+        self.items.iter().rposition(pred)
     }
 
-    // ---------------------------------------------------------------------------------------
-    // The conversation
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
 
-    fn render_thread(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let remote = self.remote().expect("connected");
+    /// Jumps to the newest item (after the user sends something).
+    pub fn scroll_to_end(&self) {
+        self.list.scroll_to(ListOffset {
+            item_ix: self.items.len(),
+            offset_in_item: px(0.),
+        });
+    }
+}
+
+impl Workspace {
+    /// The conversation with the remote machine: the thread, then where the next message is
+    /// written.
+    pub fn render_thread_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let pane = div().flex().flex_col().flex_1().min_w_0().h_full();
+        let Some(remote) = self.remote() else { return pane };
         let waiting = remote.running
             && !matches!(
                 remote.thread.last(),
@@ -350,59 +107,103 @@ impl Workspace {
                         ..
                     })
             );
-        let can_type = remote.closed.is_none();
-        div()
-            .id("thread")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(&self.thread_scroll)
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(14.))
+        // The list asks for items while laying out, after this render, so it reads them
+        // through a handle rather than borrowing `self`.
+        let this = cx.entity().downgrade();
+        let items = list(remote.thread.list.clone(), move |ix, _, cx| {
+            let Some(workspace) = this.upgrade() else {
+                return div().into_any_element();
+            };
+            let workspace = workspace.read(cx);
+            match workspace.remote().and_then(|r| r.thread.items.get(ix)) {
+                Some(item) => div()
                     .px(px(20.))
-                    .py(px(16.))
-                    // Each item fades in once, when it first appears.
-                    .children(
-                        remote
-                            .thread
-                            .iter()
-                            .enumerate()
-                            .map(|(ix, item)| enter(div().child(render_item(item)), ("item", ix), 4.)),
-                    )
-                    .when(waiting, |d| {
-                        d.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(8.))
-                                .text_color(color(theme::DIM))
-                                .italic()
-                                .child(spinner("thinking", px(13.), theme::DIM))
-                                .child("Pensando…"),
-                        )
-                    })
-                    .when(can_type, |d| {
-                        // The next message is written in place, at the end of the thread.
-                        d.child(
-                            div().flex().gap(px(12.)).pt(px(4.)).child(avatar()).child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .pt(px(2.))
-                                    .text_size(theme::PROSE_TEXT)
-                                    .line_height(px(23.))
-                                    .child(self.composer.clone()),
-                            ),
-                        )
-                    })
-                    .child(div().h(px(40.))),
-            )
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.composer.update(cx, |f, _| f.focus(window));
-            }))
+                    .pt(px(if ix == 0 { 18. } else { 8. }))
+                    .pb(px(8.))
+                    .child(render_item(item))
+                    .into_any_element(),
+                None => div().into_any_element(),
+            }
+        })
+        .size_full();
+        pane.child(div().flex_1().min_h_0().child(items))
+            .when(waiting, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .px(px(20.))
+                        .pb(px(6.))
+                        .text_color(color(theme::DIM))
+                        .child(spinner("thinking", px(13.), theme::DIM))
+                        .child("Pensando…"),
+                )
+            })
+            .child(self.render_composer(window, cx))
+    }
+
+    /// The message box, docked under the thread. Its button sends, or stops Claude mid-turn.
+    fn render_composer(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (running, closed) = self.remote().map_or((false, true), |r| (r.running, r.closed.is_some()));
+        let focused = self.composer.focus_handle(cx).is_focused(window);
+        let has_text = !self.composer.read(cx).text().trim().is_empty();
+        let action = if running {
+            div()
+                .id("stop")
+                .bg(color(theme::RED))
+                .hover(|s| s.opacity(0.85))
+                .tooltip(tooltip("Parar o Claude"))
+                .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
+                .child(icon(Icon::Stop, color(theme::BG)).size(px(12.)))
+        } else {
+            div()
+                .id("send")
+                .bg(color(if has_text { theme::ACCENT } else { theme::HOVER }))
+                .when(has_text, |d| {
+                    d.hover(|s| s.opacity(0.85))
+                        .tooltip(tooltip("Enviar (Enter)"))
+                        .on_click(cx.listener(|this, _, window, cx| this.send_prompt(window, cx)))
+                })
+                .child(icon(Icon::ArrowUp, color(if has_text { theme::BG } else { theme::DIM })).size(px(14.)))
+        };
+        div().flex_none().px(px(14.)).pt(px(4.)).pb(px(14.)).child(
+            div()
+                .id("composer")
+                .flex()
+                .items_end()
+                .gap(px(8.))
+                .p(px(10.))
+                .rounded(px(8.))
+                .bg(color(theme::ELEVATED))
+                .border_1()
+                .border_color(color(if focused { theme::FOCUS_BORDER } else { theme::BORDER }))
+                .cursor_text()
+                .when(closed, |d| d.opacity(0.5))
+                .on_click(cx.listener(|this, _, window, cx| this.composer.update(cx, |f, _| f.focus(window))))
+                .child(
+                    div()
+                        .id("composer-scroll")
+                        .flex_1()
+                        .min_w_0()
+                        .max_h(px(220.))
+                        .overflow_y_scroll()
+                        .text_size(theme::PROSE_TEXT)
+                        .line_height(px(22.))
+                        .child(self.composer.clone()),
+                )
+                .child(
+                    action
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .justify_center()
+                        .size(px(28.))
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .active(|s| s.opacity(0.7)),
+                ),
+        )
     }
 }
 
@@ -667,53 +468,6 @@ fn output_block(output: &str, failed: bool) -> AnyElement {
         );
     }
     frame.into_any_element()
-}
-
-fn card() -> gpui::Div {
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(10.))
-        .p(px(18.))
-        .rounded(px(8.))
-        .bg(color(theme::BAR))
-        .border_1()
-        .border_color(color(theme::BORDER))
-}
-
-fn section_title(text: &'static str) -> impl IntoElement {
-    div()
-        .text_size(px(13.))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(color(theme::TEXT_BRIGHT))
-        .child(text)
-}
-
-fn field(label: &'static str, input: AnyElement) -> impl IntoElement {
-    div()
-        .flex()
-        .items_center()
-        .gap(px(10.))
-        .child(div().w(px(90.)).flex_none().text_color(color(theme::MUTED)).child(label))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .h(px(32.))
-                .px(px(10.))
-                .flex()
-                .items_center()
-                .rounded(px(6.))
-                .bg(color(theme::BG))
-                .border_1()
-                .border_color(color(theme::BORDER))
-                .text_size(px(14.))
-                .child(input),
-        )
-}
-
-fn dot(c: u32) -> impl IntoElement {
-    div().size(px(8.)).flex_none().rounded_full().bg(color(c))
 }
 
 #[cfg(test)]

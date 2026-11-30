@@ -4,8 +4,10 @@
 // Release builds on Windows are GUI apps: no console window behind them.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod chrome;
 mod editor;
 mod highlight;
+mod home;
 mod icons;
 mod menus;
 mod terminal_view;
@@ -32,7 +34,7 @@ fn main() {
     let handle = runtime.handle().clone();
 
     Application::new().with_assets(icons::Assets).run(move |cx: &mut App| {
-        theme::init_code_family(&cx.text_system().all_font_names());
+        theme::init_fonts(&cx.text_system().all_font_names());
         text_field::bind_keys(cx);
         cx.bind_keys([KeyBinding::new("cmd-q", Quit, None), KeyBinding::new("alt-f4", Quit, None)]);
         // Pane toggles (shown in their tooltips via `ui::shortcut`). Off macOS they take Shift as
@@ -61,7 +63,8 @@ fn main() {
                 titlebar: Some(TitlebarOptions {
                     title: Some("RemoteClaudeDesk".into()),
                     appears_transparent: true,
-                    traffic_light_position: Some(point(px(12.), px(8.))),
+                    // Centered in the title bar (theme::TITLE_BAR_HEIGHT).
+                    traffic_light_position: Some(point(px(14.), px(11.))),
                 }),
                 window_min_size: Some(size(px(900.), px(560.))),
                 ..Default::default()
