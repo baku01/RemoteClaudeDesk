@@ -383,7 +383,11 @@ impl Workspace {
         }
         self.claude.backend = backend;
         self.editing_api_key = false;
-        self.save_claude_settings(cx);
+        let msg = match backend {
+            Backend::Proxy => "Usando Proxy do Claude Code",
+            Backend::Anthropic => "Usando API da Anthropic",
+        };
+        self.save_claude_settings(Some((msg, theme::ACCENT)), cx);
     }
 
     pub fn save_api_key(&mut self, cx: &mut Context<Self>) {
@@ -394,13 +398,13 @@ impl Workspace {
         self.claude.api_key = Some(key);
         self.editing_api_key = false;
         self.api_key_field.update(cx, |f, cx| f.set_text("", cx));
-        self.save_claude_settings(cx);
+        self.save_claude_settings(Some(("Chave da API salva", theme::GREEN)), cx);
     }
 
     pub fn remove_api_key(&mut self, cx: &mut Context<Self>) {
         self.claude.api_key = None;
         self.editing_api_key = false;
-        self.save_claude_settings(cx);
+        self.save_claude_settings(Some(("Chave da API removida", theme::YELLOW)), cx);
     }
 
     pub fn edit_api_key(&mut self, editing: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -412,9 +416,11 @@ impl Workspace {
         cx.notify();
     }
 
-    fn save_claude_settings(&mut self, cx: &mut Context<Self>) {
+    fn save_claude_settings(&mut self, feedback: Option<(&'static str, u32)>, cx: &mut Context<Self>) {
         if let Err(e) = self.claude.save() {
             self.show_toast(format!("Não foi possível salvar: {e:#}"), theme::RED, cx);
+        } else if let Some((msg, accent)) = feedback {
+            self.show_toast(msg, accent, cx);
         }
         self.check_claude_status(cx);
     }

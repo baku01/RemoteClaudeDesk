@@ -15,11 +15,12 @@ use serde_json::Value;
 use crate::highlight::Lang;
 use crate::icons::{icon, Icon};
 use crate::markdown::{highlighted_multiline, render_markdown};
-use crate::menus::Menu;
+use crate::menus::{access_color, access_icon, Menu};
 use crate::selectable_text::{selection_key, SelectableText, TextSelection};
 use crate::theme::{self, color};
-use crate::ui::{badge, icon_button, popover_above, spinner, tooltip};
+use crate::ui::{badge, icon_button, popover_above, pulse_dot, spinner, tooltip};
 use crate::workspace::{bar, header_button, Workspace, EFFORTS, MODELS};
+use rcd_core::protocol::Access;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToolState {
@@ -452,6 +453,7 @@ impl Workspace {
                 .child(
                     div()
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .gap(px(6.))
                         .pt(px(2.))
@@ -465,7 +467,7 @@ impl Workspace {
                         ))
                         .child(self.render_composer_menu(
                             Menu::Access,
-                            crate::menus::access_icon(self.access),
+                            access_icon(self.access),
                             self.access.label(),
                             "O que o Claude pode fazer no computador remoto",
                             cx,
@@ -473,9 +475,11 @@ impl Workspace {
                         .child(div().flex_1())
                         .child(
                             div()
+                                .id("composer-newline-hint")
                                 .text_size(px(11.))
                                 .text_color(color(theme::DIM))
-                                .child("Shift+Enter quebra linha"),
+                                .tooltip(tooltip("Shift+Enter para quebrar linha · Enter para enviar"))
+                                .child("⇧↵ linha"),
                         )
                         .child(
                             action
@@ -506,6 +510,19 @@ impl Workspace {
             Menu::Effort => "composer-effort",
             Menu::Access => "composer-access",
         };
+        let warn_access = kind == Menu::Access && self.access == Access::FullAccess;
+        let icon_color = match kind {
+            Menu::Access => access_color(self.access),
+            _ if open => theme::ACCENT,
+            _ => theme::MUTED,
+        };
+        let (bg, border, fg) = if open {
+            (theme::HOVER_STRONG, theme::BORDER_STRONG, theme::TEXT_BRIGHT)
+        } else if warn_access {
+            (theme::WARNING_BG, theme::YELLOW, theme::YELLOW)
+        } else {
+            (theme::BAR, theme::BORDER, theme::MUTED)
+        };
         div()
             .relative()
             .child(
@@ -519,15 +536,16 @@ impl Workspace {
                     .rounded(px(5.))
                     .cursor_pointer()
                     .text_size(px(12.))
-                    .text_color(color(if open { theme::TEXT_BRIGHT } else { theme::MUTED }))
-                    .bg(color(if open { theme::HOVER_STRONG } else { theme::BAR }))
+                    .text_color(color(fg))
+                    .bg(color(bg))
                     .border_1()
-                    .border_color(color(if open { theme::BORDER_STRONG } else { theme::BORDER }))
+                    .border_color(color(border))
                     .hover(|s| s.bg(color(theme::HOVER_STRONG)).text_color(color(theme::TEXT_BRIGHT)))
+                    .active(|s| s.bg(color(theme::SELECTED)))
                     .when(!open, |d| d.tooltip(tooltip(hint)))
-                    .child(icon(glyph, color(if open { theme::ACCENT } else { theme::MUTED })).size(px(12.)))
+                    .child(icon(glyph, color(icon_color)).size(px(12.)))
                     .child(value)
-                    .child(icon(Icon::ChevronDown, color(theme::DIM)).size(px(10.)))
+                    .child(icon(Icon::ChevronDown, color(if warn_access { theme::YELLOW } else { theme::DIM })).size(px(10.)))
                     .on_click(cx.listener(move |this, _, window, cx| this.toggle_menu(kind, window, cx))),
             )
             .when_some(self.render_menu(kind, cx), |d, menu| d.child(popover_above(menu, false)))
@@ -549,11 +567,23 @@ fn render_item(ix: usize, item: &ThreadItem, ws: &WeakEntity<Workspace>, selecti
         ThreadItem::Usage(text) => div()
             .flex()
             .justify_end()
-            .px(px(4.))
-            .text_size(px(11.))
-            .line_height(px(15.))
-            .text_color(color(theme::DIM))
-            .child(SelectableText::new(selection_key(("usage", ix)), text.clone(), selection.clone()))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .px(px(8.))
+                    .py(px(3.))
+                    .rounded(px(5.))
+                    .bg(color(theme::BAR))
+                    .border_1()
+                    .border_color(color(theme::BORDER))
+                    .text_size(px(11.))
+                    .line_height(px(15.))
+                    .text_color(color(theme::MUTED))
+                    .child(icon(Icon::Sparkle, color(theme::DIM)).size(px(10.)))
+                    .child(SelectableText::new(selection_key(("usage", ix)), text.clone(), selection.clone())),
+            )
             .into_any_element(),
         ThreadItem::Tool {
             name,
@@ -758,7 +788,7 @@ pub fn usage_line(turn: &rcd_core::agent::Usage, requests: u32, conversation: &r
 }
 
 /// `850`, `12,3 mil`, `1,2 mi`.
-fn tokens(n: u64) -> String {
+pub fn tokens(n: u64) -> String {
     let short = |value: f64, unit: &str| format!("{value:.1} {unit}").replace('.', ",");
     match n {
         0..=999 => n.to_string(),
@@ -910,7 +940,7 @@ fn render_tool(
                 .map(|op| op.summary().trim_start_matches("planilha ").to_string())
                 .unwrap_or_else(|_| path.clone());
             // Binary files: the editor cannot show them.
-            (label, Some(Icon::File), what, None)
+            (label, Some(Icon::Table), what, None)
         }
         "docx_write" => ("Documento", Some(Icon::File), path.clone(), None),
         "todo" => {
@@ -918,12 +948,20 @@ fn render_tool(
             let done = input["items"]
                 .as_array()
                 .map_or(0, |a| a.iter().filter(|i| i["status"] == "done").count());
-            ("Tarefas", Some(Icon::Check), format!("{done} de {items} feitas"), None)
+            ("Tarefas", Some(Icon::ListTodo), format!("{done} de {items} feitas"), None)
         }
         other => (other, None, input.to_string(), None),
     };
 
     let is_screen = matches!(name, "screen_state" | "screenshot" | "screen_act");
+    let is_spreadsheet = matches!(name, "xlsx_read" | "xlsx_write");
+    let is_search_or_doc = matches!(name, "grep" | "glob" | "docx_write");
+    let is_todo = name == "todo";
+    let todo_items_count = if is_todo {
+        input["items"].as_array().map_or(0, Vec::len)
+    } else {
+        0
+    };
     let shot_caption = format!("{badge_label} · {target}");
 
     let status_icon: AnyElement = match state {
@@ -935,14 +973,19 @@ fn render_tool(
         ToolState::Failed => (theme::RED, theme::REMOVED_BG),
         ToolState::Running => (theme::ACCENT, theme::ACCENT_BG),
         ToolState::Done if is_screen => (theme::YELLOW, theme::WARNING_BG),
+        ToolState::Done if is_spreadsheet => (theme::GREEN, theme::ADDED_BG),
+        ToolState::Done if is_search_or_doc => (theme::ACCENT, theme::ACCENT_BG),
+        ToolState::Done if is_todo => (theme::PURPLE, theme::THINKING_BG),
         ToolState::Done => (theme::TEXT, theme::HOVER),
     };
 
     let has_details = match name {
         "edit" | "write" | "bash" => true,
+        "todo" => todo_items_count > 0,
         _ => !output.is_empty() || image.is_some(),
     };
 
+    let chevron_open = if is_todo { !expanded } else { expanded };
     let ws_expand = ws.clone();
     let header = div()
         .id(("tool-hdr", ix))
@@ -957,7 +1000,7 @@ fn render_tool(
             })
         })
         .when(has_details, |d| {
-            d.child(icon(if expanded { Icon::ChevronDown } else { Icon::ChevronRight }, color(theme::DIM)).size(px(11.)))
+            d.child(icon(if chevron_open { Icon::ChevronDown } else { Icon::ChevronRight }, color(theme::DIM)).size(px(11.)))
         })
         .child(status_icon)
         .child(badge(badge_icon, badge_label.to_string(), badge_fg, badge_bg, None))
@@ -1004,9 +1047,11 @@ fn render_tool(
         .child(header);
 
     // Body: edit/write/bash always show a compact preview (or full content when expanded);
-    // read/list show their output when expanded or failed.
+    // todo shows its checklist directly (collapsible via the header);
+    // read/list/search/office show their output when expanded or failed.
     let show_body = match name {
         "edit" | "write" | "bash" => true,
+        "todo" => todo_items_count > 0 && !expanded,
         _ => expanded || (state == ToolState::Failed && !output.is_empty()),
     };
 
@@ -1114,6 +1159,9 @@ fn render_tool(
                 if !output.is_empty() {
                     body = body.child(output_block(ix, output, state == ToolState::Failed, limit, expanded, ws, selection));
                 }
+            }
+            "todo" => {
+                body = body.child(todo_checklist(ix, input, selection));
             }
             _ => {
                 if !output.is_empty() {
@@ -1311,6 +1359,102 @@ fn output_block(
         frame = frame.child(expand_footer(ix, hidden, expanded, ws));
     }
     frame.into_any_element()
+}
+
+fn todo_checklist(ix: usize, input: &Value, selection: &Entity<TextSelection>) -> AnyElement {
+    let items = input["items"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let total = items.len().max(1);
+    let done = items.iter().filter(|i| i["status"] == "done").count();
+    let frac = done as f32 / total as f32;
+    let all_done = done == items.len() && !items.is_empty();
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(6.))
+        .child(
+            div()
+                .w_full()
+                .h(px(4.))
+                .rounded_full()
+                .bg(color(theme::HOVER))
+                .overflow_hidden()
+                .child(div().h_full().w(gpui::relative(frac)).rounded_full().bg(color(if all_done {
+                    theme::GREEN
+                } else {
+                    theme::ACCENT
+                }))),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .children(items.iter().enumerate().map(|(row_ix, item)| {
+                    let status = item["status"].as_str().unwrap_or("pending");
+                    let text = item["content"].as_str().unwrap_or_default().to_string();
+                    let sel_id = selection_key(("todo-row", ix, row_ix));
+                    let marker: AnyElement = match status {
+                        "done" => div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .justify_center()
+                            .size(px(14.))
+                            .rounded_full()
+                            .bg(color(theme::ADDED_BG))
+                            .border_1()
+                            .border_color(color(theme::GREEN))
+                            .child(icon(Icon::Check, color(theme::GREEN)).size(px(9.)))
+                            .into_any_element(),
+                        "in_progress" => div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .justify_center()
+                            .size(px(14.))
+                            .rounded_full()
+                            .bg(color(theme::ACCENT_BG))
+                            .border_1()
+                            .border_color(color(theme::ACCENT))
+                            .child(pulse_dot(("todo-live", ix * 100 + row_ix), px(6.), theme::ACCENT))
+                            .into_any_element(),
+                        _ => div()
+                            .flex_none()
+                            .size(px(14.))
+                            .rounded_full()
+                            .border_1()
+                            .border_color(color(theme::DIM))
+                            .into_any_element(),
+                    };
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap(px(8.))
+                        .px(px(4.))
+                        .py(px(2.))
+                        .rounded(px(4.))
+                        .when(status == "in_progress", |d| d.bg(color(theme::BG)))
+                        .child(div().pt(px(2.)).child(marker))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(12.5))
+                                .line_height(px(18.))
+                                .map(|d| match status {
+                                    "done" => d.text_color(color(theme::MUTED)).line_through(),
+                                    "in_progress" => d.text_color(color(theme::TEXT_BRIGHT)).font_weight(FontWeight::MEDIUM),
+                                    _ => d.text_color(color(theme::TEXT)),
+                                })
+                                .child(SelectableText::new(sel_id, text, selection.clone())),
+                        )
+                        .when(status == "in_progress", |d| {
+                            d.child(badge(None, "Em curso", theme::ACCENT, theme::ACCENT_BG, None))
+                        })
+                })),
+        )
+        .into_any_element()
 }
 
 fn or_dot(path: String) -> String {

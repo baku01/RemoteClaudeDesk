@@ -199,10 +199,15 @@ impl Workspace {
             Menu::Model => self.model_ix = choice,
             Menu::Effort => self.effort_ix = choice,
             Menu::Access => {
-                self.access = Access::ALL[choice];
+                let next = Access::ALL[choice];
+                let changed = self.access != next;
+                self.access = next;
                 // From the next tool call on, even in the middle of a turn.
                 if let ConnectState::Connected(remote) = &self.connect {
                     remote.session.set_access(self.access);
+                }
+                if changed {
+                    self.show_toast(format!("Modo de acesso: {}", self.access.label()), access_color(self.access), cx);
                 }
             }
         }
@@ -233,12 +238,15 @@ impl Workspace {
                 Menu::Effort => div().flex().gap(px(6.)).child(EFFORTS[choice]).when(choice == DEFAULT_EFFORT, |d| {
                     d.child(div().text_color(color(theme::MUTED)).child("(padrão)"))
                 }),
-                Menu::Access => div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(icon(access_icon(Access::ALL[choice]), color(theme::MUTED)).size(px(13.)))
-                    .child(Access::ALL[choice].label()),
+                Menu::Access => {
+                    let mode = Access::ALL[choice];
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(icon(access_icon(mode), color(access_color(mode))).size(px(13.)))
+                        .child(mode.label())
+                }
             };
             menu_item(("menu-item", pos), label, pos == menu.highlighted, choice == current)
                 .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
@@ -252,6 +260,11 @@ impl Workspace {
                 .on_click(cx.listener(move |this, _, window, cx| this.choose(kind, choice, window, cx)))
         });
 
+        let model_provider = if self.claude_config().backend == rcd_core::agent::Backend::Anthropic {
+            "Claude (API da Anthropic)"
+        } else {
+            "Claude (Proxy)"
+        };
         let body = popover()
             .id("menu")
             .track_focus(&self.menus.focus)
@@ -274,9 +287,9 @@ impl Workspace {
                             .child(icon(Icon::Search, color(theme::DIM)).size(px(13.)))
                             .child(div().flex_1().min_w_0().child(self.menus.model_filter.clone())),
                     )
-                    .child(menu_title("Claude (Proxy)")),
+                    .child(menu_title(model_provider)),
                 Menu::Effort => d.w(px(220.)).child(menu_title("Esforço de raciocínio")),
-                Menu::Access => d.w(px(250.)).child(menu_title("Acesso do Claude")),
+                Menu::Access => d.w(px(270.)).child(menu_title("Acesso do Claude")),
             })
             .children(rows)
             // What the highlighted mode means on this host (Windows cannot confine commands).
@@ -289,14 +302,28 @@ impl Workspace {
                 d.child(
                     div()
                         .mt(px(4.))
-                        .pt(px(6.))
-                        .px(px(8.))
-                        .pb(px(2.))
-                        .border_t_1()
+                        .p(px(8.))
+                        .rounded(px(5.))
+                        .bg(color(theme::BG))
+                        .border_1()
                         .border_color(color(theme::BORDER))
-                        .text_size(px(11.))
-                        .text_color(color(theme::DIM))
-                        .child(shown.description(&os)),
+                        .flex()
+                        .items_start()
+                        .gap(px(7.))
+                        .child(
+                            div()
+                                .pt(px(2.))
+                                .child(icon(access_icon(shown), color(access_color(shown))).size(px(12.))),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(11.5))
+                                .line_height(px(16.))
+                                .text_color(color(theme::MUTED))
+                                .child(shown.description(&os)),
+                        ),
                 )
             })
             .when(entries.is_empty(), |d| {
@@ -318,5 +345,14 @@ pub fn access_icon(access: Access) -> Icon {
         Access::ReadOnly => Icon::Shield,
         Access::WorkspaceWrite => Icon::ShieldPen,
         Access::FullAccess => Icon::ShieldAlert,
+    }
+}
+
+/// Semantic accent for each access mode.
+pub fn access_color(access: Access) -> u32 {
+    match access {
+        Access::ReadOnly => theme::GREEN,
+        Access::WorkspaceWrite => theme::ACCENT,
+        Access::FullAccess => theme::YELLOW,
     }
 }

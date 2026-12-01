@@ -3,31 +3,36 @@
 use gpui::{div, prelude::*, px, Context, FontWeight, MouseButton, SharedString, Window, WindowControlArea};
 
 use crate::icons::{icon, Icon};
+use crate::menus::{access_color, access_icon};
 use crate::theme::{self, color};
 use crate::ui::{badge, pulse_dot, shortcut, spinner, status_item, tooltip};
 use crate::workspace::{header_button, ConnectState, UpdateState, Workspace};
+use rcd_core::protocol::Access;
 
 /// Room for the traffic lights, which macOS draws over the start of the bar.
 const TRAFFIC_LIGHTS: f32 = 80.;
 
 impl Workspace {
     pub fn render_title_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (title, detail, dot, live, screen_active): (SharedString, Option<String>, Option<u32>, bool, bool) = match &self.connect {
-            ConnectState::Connected(r) => (
-                r.info.name.clone().into(),
-                Some(format!(
-                    "ID {} · {}",
-                    rcd_core::identity::format_id(&r.info.id),
-                    r.session.path().label()
-                )),
-                Some(if r.closed.is_some() { theme::RED } else { theme::GREEN }),
-                r.closed.is_none(),
-                r.info.screen && r.closed.is_none(),
-            ),
-            ConnectState::Connecting { .. } => ("Conectando…".into(), None, Some(theme::YELLOW), false, false),
-            ConnectState::Idle { .. } => ("RemoteClaudeDesk".into(), None, None, false, false),
-        };
+        let (title, detail, dot, live, screen_active, remote_os): (SharedString, Option<String>, Option<u32>, bool, bool, String) =
+            match &self.connect {
+                ConnectState::Connected(r) => (
+                    r.info.name.clone().into(),
+                    Some(format!(
+                        "ID {} · {}",
+                        rcd_core::identity::format_id(&r.info.id),
+                        r.session.path().label()
+                    )),
+                    Some(if r.closed.is_some() { theme::RED } else { theme::GREEN }),
+                    r.closed.is_none(),
+                    r.info.screen && r.closed.is_none(),
+                    r.info.os.clone(),
+                ),
+                ConnectState::Connecting { .. } => ("Conectando…".into(), None, Some(theme::YELLOW), false, false, String::new()),
+                ConnectState::Idle { .. } => ("RemoteClaudeDesk".into(), None, None, false, false, String::new()),
+            };
         let connected = self.remote().is_some();
+        let access_badge = live.then_some(self.access).filter(|a| *a != Access::WorkspaceWrite);
 
         div()
             .id("title-bar")
@@ -101,6 +106,18 @@ impl Workspace {
                             .occlude()
                             .tooltip(tooltip("O computador remoto liberou controle da tela nesta sessão")),
                         )
+                    })
+                    .when_some(access_badge, |d, mode| {
+                        let (fg, bg) = match mode {
+                            Access::ReadOnly => (access_color(mode), theme::ADDED_BG),
+                            _ => (access_color(mode), theme::WARNING_BG),
+                        };
+                        d.child(
+                            badge(Some(access_icon(mode)), mode.label(), fg, bg, Some(fg))
+                                .id("title-access-badge")
+                                .occlude()
+                                .tooltip(tooltip(format!("Modo de acesso: {}", mode.description(&remote_os)))),
+                        )
                     }),
             )
             .when(connected, |bar| bar.child(self.render_session_controls(cx)))
@@ -165,6 +182,10 @@ impl Workspace {
         };
         let running = self.remote().is_some_and(|r| r.running);
         let cursor = self.active_editor_cursor();
+        let usage = self
+            .remote()
+            .map(|r| r.conversation_usage)
+            .filter(|u| u.total_input() + u.output > 0);
 
         div()
             .flex()
@@ -234,6 +255,39 @@ impl Workspace {
                         .child(format!("Ln {line}, Col {col}")),
                 )
             })
+            .when_some(usage, |d, u| {
+                let input = u.total_input();
+                let cached = (u.cache_read * 100)
+                    .checked_div(input)
+                    .map(|p| format!(" ({p}% do cache)"))
+                    .unwrap_or_default();
+                let label = format!("{} in · {} out", crate::thread::tokens(input), crate::thread::tokens(u.output));
+                let tip = format!(
+                    "Uso acumulado nesta conversa: {} tokens de entrada{cached} e {} de saída.",
+                    crate::thread::tokens(input),
+                    crate::thread::tokens(u.output)
+                );
+                d.child(
+                    div()
+                        .id("status-usage")
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(px(4.))
+                        .px(px(6.))
+                        .h(px(20.))
+                        .rounded(px(4.))
+                        .bg(color(theme::BG))
+                        .border_1()
+                        .border_color(color(theme::BORDER))
+                        .font_family(theme::code_family())
+                        .text_size(px(11.))
+                        .text_color(color(theme::MUTED))
+                        .tooltip(tooltip(tip))
+                        .child(icon(Icon::Sparkle, color(theme::DIM)).size(px(10.)))
+                        .child(label),
+                )
+            })
             .when(running, |d| d.child(spinner("running", px(13.), theme::ACCENT)))
             .child(self.render_proxy_status(cx))
             .child(self.render_network_status())
@@ -243,6 +297,7 @@ impl Workspace {
     fn render_proxy_status(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let config = self.claude_config();
         let api = config.backend == rcd_core::agent::Backend::Anthropic;
+        let checking = self.claude_online.is_none() && (!api || config.api_key.is_some());
         let (dot, label) = match (api, self.claude_online) {
             (false, Some(true)) => (theme::GREEN, "Proxy"),
             (false, Some(false)) => (theme::RED, "Proxy offline"),
@@ -262,7 +317,11 @@ impl Workspace {
         };
         status_item("proxy-status", false)
             .tooltip(tooltip(tip))
-            .child(div().size(px(7.)).rounded_full().bg(color(dot)))
+            .child(if checking {
+                spinner("claude-status-spin", px(11.), theme::ACCENT).into_any_element()
+            } else {
+                div().size(px(7.)).rounded_full().bg(color(dot)).into_any_element()
+            })
             .child(label)
             .on_click(cx.listener(|this, _, _, cx| this.check_claude_status(cx)))
     }

@@ -549,10 +549,35 @@ impl Workspace {
         };
         // `RCD_BACKEND` in the environment wins over the buttons.
         let forced = config.backend != self.claude.backend;
-        let choice = |id: &'static str, label: &'static str, backend: Backend, cx: &mut Context<Self>| {
+        let checking = self.claude_online.is_none() && (!api || has_key);
+        let choice = |id: &'static str, glyph: Icon, label: &'static str, backend: Backend, cx: &mut Context<Self>| {
             let on = config.backend == backend;
-            action_button(id, None, label, if on { ButtonVariant::Primary } else { ButtonVariant::Secondary })
+            div()
+                .id(id)
+                .flex()
                 .flex_1()
+                .items_center()
+                .justify_center()
+                .gap(px(6.))
+                .h(px(28.))
+                .px(px(10.))
+                .rounded(px(5.))
+                .cursor_pointer()
+                .text_size(theme::UI_SMALL)
+                .font_weight(if on { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                .when(on, |d| {
+                    d.bg(color(theme::ELEVATED))
+                        .border_1()
+                        .border_color(color(theme::BORDER_STRONG))
+                        .text_color(color(theme::TEXT_BRIGHT))
+                })
+                .when(!on, |d| {
+                    d.text_color(color(theme::MUTED))
+                        .hover(|s| s.bg(color(theme::HOVER)).text_color(color(theme::TEXT)))
+                        .active(|s| s.bg(color(theme::SELECTED)))
+                })
+                .child(icon(glyph, color(if on { theme::ACCENT } else { theme::MUTED })).size(px(12.)))
+                .child(label)
                 .on_click(cx.listener(move |this, _, _, cx| this.set_backend(backend, cx)))
         };
         card()
@@ -569,7 +594,11 @@ impl Workspace {
                             .flex()
                             .items_center()
                             .gap(px(8.))
-                            .child(dot(dot_color))
+                            .child(if checking {
+                                spinner("claude-check", px(12.), theme::ACCENT).into_any_element()
+                            } else {
+                                dot(dot_color).into_any_element()
+                            })
                             .child(
                                 div()
                                     .text_size(theme::UI_TEXT)
@@ -587,9 +616,15 @@ impl Workspace {
             .child(
                 div()
                     .flex()
-                    .gap(px(6.))
-                    .child(choice("backend-proxy", "Proxy do Claude Code", Backend::Proxy, cx))
-                    .child(choice("backend-api", "API da Anthropic", Backend::Anthropic, cx)),
+                    .items_center()
+                    .gap(px(3.))
+                    .p(px(3.))
+                    .rounded(px(7.))
+                    .bg(color(theme::BG))
+                    .border_1()
+                    .border_color(color(theme::BORDER))
+                    .child(choice("backend-proxy", Icon::Terminal, "Proxy do Claude Code", Backend::Proxy, cx))
+                    .child(choice("backend-api", Icon::Key, "API da Anthropic", Backend::Anthropic, cx)),
             )
             .when(forced, |d| {
                 d.child(hint("Escolhido pela variável de ambiente RCD_BACKEND, que prevalece sobre estes botões."))
@@ -630,20 +665,55 @@ impl Workspace {
                 .flex()
                 .items_center()
                 .gap(px(8.))
+                .px(px(10.))
+                .py(px(8.))
+                .rounded(px(7.))
+                .bg(color(theme::BG))
+                .border_1()
+                .border_color(color(theme::BORDER))
+                .child(icon(Icon::Key, color(theme::GREEN)).size(px(13.)))
                 .child(
                     div()
+                        .flex()
                         .flex_1()
                         .min_w_0()
-                        .text_size(theme::UI_TEXT)
-                        .text_color(color(theme::TEXT))
-                        .child("Chave salva: ")
-                        .child(div().font_family(theme::code_family()).child(hint_text)),
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .text_size(theme::UI_SMALL)
+                                .text_color(color(theme::MUTED))
+                                .child("Chave salva"),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .px(px(6.))
+                                .py(px(2.))
+                                .rounded(px(4.))
+                                .bg(color(theme::BAR))
+                                .border_1()
+                                .border_color(color(theme::BORDER))
+                                .font_family(theme::code_family())
+                                .text_size(px(11.5))
+                                .text_color(color(theme::TEXT_BRIGHT))
+                                .child(hint_text),
+                        ),
                 )
                 .child(
                     button("api-key-change", "Trocar", false)
+                        .h(px(26.))
+                        .px(px(10.))
+                        .text_size(theme::UI_SMALL)
                         .on_click(cx.listener(|this, _, window, cx| this.edit_api_key(true, window, cx))),
                 )
-                .child(button("api-key-remove", "Remover", false).on_click(cx.listener(|this, _, _, cx| this.remove_api_key(cx))))
+                .child(
+                    icon_button("api-key-remove", Icon::Trash, false)
+                        .tooltip(tooltip("Remover a chave salva"))
+                        .hover(|s| s.bg(color(theme::REMOVED_BG)))
+                        .on_click(cx.listener(|this, _, _, cx| this.remove_api_key(cx))),
+                )
                 .into_any_element();
         }
         let focused = self.api_key_field.focus_handle(cx).is_focused(window);

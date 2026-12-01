@@ -43,6 +43,9 @@ pub enum Icon {
     Maximize,
     ShieldPen,
     ShieldAlert,
+    Table,
+    ListTodo,
+    Key,
 }
 
 const HEAD: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="black" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round">"#;
@@ -86,6 +89,9 @@ impl Icon {
             Icon::Maximize => "maximize",
             Icon::ShieldPen => "shield-pen",
             Icon::ShieldAlert => "shield-alert",
+            Icon::Table => "table",
+            Icon::ListTodo => "list-todo",
+            Icon::Key => "key",
         }
     }
 
@@ -150,6 +156,9 @@ impl Icon {
             Icon::ShieldAlert => {
                 r#"<path d="M8 1.8l5.2 2v4c0 3.2-2.3 5.4-5.2 6.4-2.9-1-5.2-3.2-5.2-6.4v-4z"/><path d="M8 5v3.4M8 10.6v.1"/>"#
             }
+            Icon::Table => r#"<rect x="2" y="2.6" width="12" height="10.8" rx="1.4"/><path d="M2 6.4h12M2 10h12M6.4 6.4v7"/>"#,
+            Icon::ListTodo => r#"<path d="M2.4 4.6l1.3 1.3 2.3-2.3M8 4.8h5.6M2.4 8.6l1.3 1.3 2.3-2.3M8 8.8h5.6M3.6 12.6h.1M8 12.6h5.6"/>"#,
+            Icon::Key => r#"<circle cx="5.4" cy="8.4" r="2.8"/><path d="M7.8 7.2L13.6 3.6M11.4 5l1.2 1.8M9.6 6.1l1.1 1.6"/>"#,
         }
     }
 
@@ -162,7 +171,7 @@ impl Icon {
     }
 }
 
-const ALL: [Icon; 36] = [
+const ALL: [Icon; 39] = [
     Icon::Logo,
     Icon::Folder,
     Icon::FolderOpen,
@@ -199,6 +208,9 @@ const ALL: [Icon; 36] = [
     Icon::Maximize,
     Icon::ShieldPen,
     Icon::ShieldAlert,
+    Icon::Table,
+    Icon::ListTodo,
+    Icon::Key,
 ];
 
 pub struct Assets;
