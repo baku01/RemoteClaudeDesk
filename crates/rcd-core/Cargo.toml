@@ -55,7 +55,7 @@ regex = "1"
 # (the crate goose's computer controller uses), Word edited directly in its XML so nothing
 # else in the file changes (same `zip` as umya), PDF text.
 umya-spreadsheet = "3"
-zip = { version = "8.6", default-features = false, features = ["deflate"] }
+zip = { version = "9.0", default-features = false, features = ["deflate"] }
 pdf-extract = "0.12"
 
 [target.'cfg(windows)'.dependencies]
