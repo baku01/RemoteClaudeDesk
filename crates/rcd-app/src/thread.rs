@@ -52,6 +52,8 @@ pub enum ThreadItem {
         text: String,
         error: bool,
     },
+    /// Tokens spent by the turn that just ended (`usage_line`).
+    Usage(String),
 }
 
 const PREVIEW_LINES: usize = 12;
@@ -536,6 +538,15 @@ fn render_item(ix: usize, item: &ThreadItem, ws: &WeakEntity<Workspace>, selecti
         } => render_thinking_block(ix, text, *finished, *collapsed, *started_at, *duration, ws, selection),
         ThreadItem::Assistant(text) => render_assistant_message(ix, text, ws, selection),
         ThreadItem::Notice { text, error } => render_notice(ix, text, *error, selection),
+        ThreadItem::Usage(text) => div()
+            .flex()
+            .justify_end()
+            .px(px(4.))
+            .text_size(px(11.))
+            .line_height(px(15.))
+            .text_color(color(theme::DIM))
+            .child(SelectableText::new(selection_key(("usage", ix)), text.clone(), selection.clone()))
+            .into_any_element(),
         ThreadItem::Tool {
             name,
             input,
@@ -717,6 +728,35 @@ fn render_thinking_block(
             )
         })
         .into_any_element()
+}
+
+/// `Turno: 24,1 mil tokens de entrada (91% do cache), 1,2 mil de saída, 3 pedidos · Conversa: ...`.
+/// Cache reads cost a tenth of other input, so the cached share is what tells a cheap turn.
+pub fn usage_line(turn: &rcd_core::agent::Usage, requests: u32, conversation: &rcd_core::agent::Usage) -> String {
+    let part = |u: &rcd_core::agent::Usage| {
+        let input = u.total_input();
+        let cached = (u.cache_read * 100)
+            .checked_div(input)
+            .map(|percent| format!(" ({percent}% do cache)"))
+            .unwrap_or_default();
+        format!("{} tokens de entrada{cached}, {} de saída", tokens(input), tokens(u.output))
+    };
+    let requests = if requests == 1 {
+        "1 pedido".to_string()
+    } else {
+        format!("{requests} pedidos")
+    };
+    format!("Turno: {}, {requests} · Conversa: {}", part(turn), part(conversation))
+}
+
+/// `850`, `12,3 mil`, `1,2 mi`.
+fn tokens(n: u64) -> String {
+    let short = |value: f64, unit: &str| format!("{value:.1} {unit}").replace('.', ",");
+    match n {
+        0..=999 => n.to_string(),
+        1_000..=999_999 => short(n as f64 / 1e3, "mil"),
+        _ => short(n as f64 / 1e6, "mi"),
+    }
 }
 
 fn render_notice(ix: usize, text: &str, error: bool, selection: &Entity<TextSelection>) -> AnyElement {
@@ -1240,6 +1280,30 @@ fn output_block(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usage_line_reads_in_portuguese() {
+        use rcd_core::agent::Usage;
+        let turn = Usage {
+            input: 1_200,
+            cache_read: 21_800,
+            cache_write: 1_100,
+            output: 1_234,
+        };
+        let conversation = Usage {
+            input: 4_000,
+            cache_read: 50_000,
+            cache_write: 4_400,
+            output: 3_100,
+        };
+        assert_eq!(
+            usage_line(&turn, 3, &conversation),
+            "Turno: 24,1 mil tokens de entrada (90% do cache), 1,2 mil de saída, 3 pedidos · \
+             Conversa: 58,4 mil tokens de entrada (85% do cache), 3,1 mil de saída"
+        );
+        assert_eq!(tokens(850), "850");
+        assert_eq!(tokens(2_500_000), "2,5 mi");
+    }
 
     #[test]
     fn preview_keeps_the_first_lines_and_counts_the_rest() {

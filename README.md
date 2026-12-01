@@ -43,10 +43,14 @@ flowchart TB
   configuração, com permissão de leitura só do seu usuário. Para gastar menos, o app pede *cache
   automático* (o histórico já enviado é relido a 10% do preço a cada pedido, enquanto a conversa
   não fica parada mais de 5 minutos), corta resultados de ferramentas em 50 mil caracteres (~12 mil
-  tokens) e orienta o Claude a ler arquivos em partes. Em sobrecarga (429/529) tenta de novo até 3
-  vezes.
+  tokens) e orienta o Claude a ler arquivos em partes. Das capturas de tela, só as 3 mais recentes
+  continuam no histórico: as antigas viram uma nota, em lotes de 5, para o cache se refazer uma vez
+  por lote e não a cada captura. Em sobrecarga (429/529) tenta de novo até 3 vezes.
 
-A escolha vale a partir da próxima conexão.
+A escolha vale a partir da próxima conexão. Nos dois modos, cada turno termina com uma linha de
+consumo: tokens de entrada (com a parte lida do cache, que custa 10%), de saída e o total da
+conversa. O esforço padrão é `medium`, o mesmo que a API usa no Opus 5.5; `high` ou mais faz o
+Claude pensar mais a cada pedido, e o raciocínio é cobrado como saída.
 
 As ferramentas seguem os nomes e formatos do DeepSeek Harness, então a compressão e a deduplicação
 de resultados do proxy funcionam. Quando o proxy comprime um resultado, ele guarda o original em
@@ -125,7 +129,7 @@ verificação.
 | `ANTHROPIC_API_KEY` | nenhum | Chave da API, quando nenhuma foi salva no app |
 | `ANTHROPIC_BASE_URL` | `https://api.anthropic.com` | Endereço da API |
 | `RCD_MODEL` | `claude-opus-5-5` | Modelo inicial (também trocável na barra de status) |
-| `RCD_EFFORT` | `high` | Esforço inicial: `low` a `max` |
+| `RCD_EFFORT` | `medium` | Esforço inicial: `low` a `max` |
 | `RCD_PORT` | `47800` | Porta UDP do app (se estiver ocupada, usa qualquer uma livre) |
 | `RCD_ROOT` | pasta do usuário | Diretório de trabalho do host |
 | `RCD_CONFIG_DIR` | pasta de configuração do sistema | Onde ficam o ID (`identity.json`) e a escolha do Claude (`claude.json`) |

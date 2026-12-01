@@ -9,7 +9,7 @@ use gpui::{
     actions, div, prelude::*, px, Animation, AnimationExt as _, AsyncWindowContext, ClipboardItem, Context, CursorStyle, Entity,
     FocusHandle, Focusable, FontWeight, MouseButton, MouseMoveEvent, Pixels, SharedString, Subscription, Task, WeakEntity, Window,
 };
-use rcd_core::agent::{self, Agent, AgentConfig, AgentEvent, Backend, ClaudeSettings};
+use rcd_core::agent::{self, Agent, AgentConfig, AgentEvent, Backend, ClaudeSettings, Usage};
 use rcd_core::controller::{self, ConnectStatus, RemoteSession, SessionEvent};
 use rcd_core::host::{self, Activity, ConnectionRequest, HostConfig, HostEvent, HostHandle};
 use rcd_core::identity::{self, recent_hosts, Identity};
@@ -42,10 +42,10 @@ pub enum UpdateState {
 
 const UPDATE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
 
-pub const MODELS: [&str; 3] = ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-4-5-20251001"];
+pub const MODELS: [&str; 3] = ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"];
 pub const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
-/// `high`, what the proxy uses when no effort is sent.
-pub const DEFAULT_EFFORT: usize = 2;
+/// `medium`: the index of `agent::DEFAULT_EFFORT`.
+pub const DEFAULT_EFFORT: usize = 1;
 const HOST_LOG_LIMIT: usize = 500;
 const PROMPT_HISTORY_LIMIT: usize = 60;
 
@@ -88,6 +88,11 @@ pub struct Remote {
     pub terminal: Option<Entity<TerminalView>>,
     /// Set when the host ended the session; the thread stays readable.
     pub closed: Option<String>,
+    /// Tokens of the turn running now and of the whole conversation, from each request's
+    /// `usage`; shown at the end of every turn.
+    pub turn_usage: Usage,
+    pub turn_requests: u32,
+    pub conversation_usage: Usage,
 }
 
 enum AgentCommand {
@@ -324,6 +329,11 @@ impl Workspace {
                     }
                     if let Some(e) = error {
                         remote.thread.push(ThreadItem::Notice { text: e, error: true });
+                    }
+                    if remote.turn_requests > 0 {
+                        let line = crate::thread::usage_line(&remote.turn_usage, remote.turn_requests, &remote.conversation_usage);
+                        remote.thread.push(ThreadItem::Usage(line));
+                        remote.turn_requests = 0;
                     }
                 }
                 self.composer.update(cx, |f, _| f.focus(window));
@@ -804,6 +814,9 @@ impl Workspace {
             active_tab: None,
             terminal: None,
             closed: None,
+            turn_usage: Usage::default(),
+            turn_requests: 0,
+            conversation_usage: Usage::default(),
         });
         let root = remote.info.root.clone();
         self.connect = ConnectState::Connected(remote);
@@ -835,6 +848,7 @@ impl Workspace {
         }
         let _ = remote.agent.send(AgentCommand::Reset);
         remote.thread.clear();
+        remote.conversation_usage = Usage::default();
         self.selection.update(cx, |s, cx| s.clear(cx));
         self.composer.update(cx, |f, _| f.focus(window));
         self.show_toast("Nova conversa iniciada", theme::ACCENT, cx);
@@ -908,6 +922,8 @@ impl Workspace {
         remote.thread.push(ThreadItem::User(text.clone()));
         remote.thread.scroll_to_end();
         remote.running = true;
+        remote.turn_usage = Usage::default();
+        remote.turn_requests = 0;
         let _ = remote.agent.send(AgentCommand::Prompt {
             text: text.clone(),
             model,
@@ -1014,6 +1030,11 @@ impl Workspace {
                     image: None,
                     expanded: false,
                 });
+            }
+            AgentEvent::Usage(usage) => {
+                remote.turn_usage.add(&usage);
+                remote.conversation_usage.add(&usage);
+                remote.turn_requests += 1;
             }
             AgentEvent::ToolFinished { id, ok, output, image } => {
                 // Decoded once here, not on every frame.
@@ -1693,5 +1714,16 @@ impl Workspace {
                 ("approval", req.peer.port() as usize),
                 10.,
             ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn effort_menu_default_is_the_agents() {
+        assert_eq!(EFFORTS[DEFAULT_EFFORT], agent::DEFAULT_EFFORT);
+        assert!(MODELS.contains(&agent::DEFAULT_MODEL));
     }
 }

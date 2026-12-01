@@ -36,7 +36,9 @@ use crate::tools::{self, Outcome};
 pub const DEFAULT_PROXY_URL: &str = "http://127.0.0.1:8788";
 pub const ANTHROPIC_API_URL: &str = "https://api.anthropic.com";
 pub const DEFAULT_MODEL: &str = "claude-opus-5-5";
-pub const DEFAULT_EFFORT: &str = "high";
+/// Opus 5.5's own default on the API; `high` makes Claude think more on every request, and
+/// thinking is billed as output, the dearest token.
+pub const DEFAULT_EFFORT: &str = "medium";
 const MAX_TOKENS: u32 = 32_000;
 /// Through the proxy, which compresses large results itself (keeping the original).
 const MAX_RESULT_CHARS_PROXY: usize = 200_000;
@@ -47,6 +49,13 @@ const MAX_RESULT_CHARS_API: usize = 50_000;
 /// Retries of an API request refused for load (429, 5xx, 529) before anything streamed.
 const MAX_RETRIES: u32 = 3;
 const SETTINGS_FILE: &str = "claude.json";
+/// Screenshots kept whole in the history sent to the API; older ones become a note.
+const KEEP_SCREENSHOTS: usize = 3;
+/// Older screenshots go this many at a time. Each removal changes the history before the cache
+/// point, so the rest is cached anew once; in batches that happens once every few screenshots
+/// instead of on every one (as in Anthropic's computer-use demo, `loop.py`, MIT).
+const PRUNE_BATCH: usize = 5;
+const PRUNED_SCREENSHOT: &str = "[Older screenshot removed to save tokens. Take a new screenshot if you need to see the screen again.]";
 
 /// Where Claude runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -229,6 +238,46 @@ pub enum AgentEvent {
         /// The screenshot Claude was given, if any.
         image: Option<crate::protocol::Image>,
     },
+    /// Tokens of one request (one per tool round), as the API or the proxy reported them.
+    Usage(Usage),
+}
+
+/// What one request cost, in the API's terms. Input is split three ways: `input` at full price,
+/// `cache_read` at a tenth, `cache_write` at 1.25 times.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Usage {
+    pub input: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    pub output: u64,
+}
+
+impl Usage {
+    /// Every input token, cached or not.
+    pub fn total_input(&self) -> u64 {
+        self.input + self.cache_read + self.cache_write
+    }
+
+    pub fn add(&mut self, other: &Usage) {
+        self.input += other.input;
+        self.cache_read += other.cache_read;
+        self.cache_write += other.cache_write;
+        self.output += other.output;
+    }
+
+    /// Takes the fields present in a `usage` object (`message_start` has all of them,
+    /// `message_delta` the running totals).
+    fn merge(&mut self, usage: &Value) {
+        let set = |field: &mut u64, key: &str| {
+            if let Some(n) = usage[key].as_u64() {
+                *field = n;
+            }
+        };
+        set(&mut self.input, "input_tokens");
+        set(&mut self.cache_read, "cache_read_input_tokens");
+        set(&mut self.cache_write, "cache_creation_input_tokens");
+        set(&mut self.output, "output_tokens");
+    }
 }
 
 /// Whether Claude can be reached as configured, without spending tokens: the proxy answers, or
@@ -317,6 +366,7 @@ impl Agent {
         self.close_dangling_tool_calls();
         self.push_user_blocks(vec![json!({ "type": "text", "text": prompt })]);
         loop {
+            self.prune_old_screenshots();
             let (content, stop_reason) = self.request(events).await?;
             let calls: Vec<(String, String, Value)> = content
                 .iter()
@@ -365,6 +415,30 @@ impl Agent {
                 results.push(result);
             }
             self.push_user_blocks(results);
+        }
+    }
+
+    /// API only: all but the newest `KEEP_SCREENSHOTS` screenshots become a short note, in
+    /// batches of `PRUNE_BATCH`. Through the proxy the history must stay byte-for-byte as sent
+    /// (it is how the proxy finds its session), so nothing is removed there.
+    fn prune_old_screenshots(&mut self) {
+        if self.config.backend != Backend::Anthropic {
+            return;
+        }
+        // (message, tool result, part) of every image, oldest first.
+        let mut images = Vec::new();
+        for (m, message) in self.messages.iter().enumerate().filter(|(_, m)| m["role"] == "user") {
+            for (r, result) in message["content"].as_array().into_iter().flatten().enumerate() {
+                for (p, part) in result["content"].as_array().into_iter().flatten().enumerate() {
+                    if result["type"] == "tool_result" && part["type"] == "image" {
+                        images.push((m, r, p));
+                    }
+                }
+            }
+        }
+        let excess = images.len().saturating_sub(KEEP_SCREENSHOTS);
+        for &(m, r, p) in &images[..excess - excess % PRUNE_BATCH] {
+            self.messages[m]["content"][r]["content"][p] = json!({ "type": "text", "text": PRUNED_SCREENSHOT });
         }
     }
 
@@ -491,6 +565,12 @@ impl Agent {
             bail!("{service} respondeu {status}: {message}");
         };
 
+        let done = |turn: StreamedTurn| {
+            if turn.usage != Usage::default() {
+                let _ = events.send(AgentEvent::Usage(turn.usage));
+            }
+            turn.finish()
+        };
         let mut turn = StreamedTurn::default();
         let mut parser = SseParser::default();
         let mut stream = resp.bytes_stream();
@@ -498,12 +578,12 @@ impl Agent {
             let chunk = chunk.map_err(|e| anyhow!("a resposta de {service} foi interrompida: {e}"))?;
             for (event, data) in parser.push(&chunk) {
                 if turn.apply(&event, &data, events)? {
-                    return Ok(turn.finish());
+                    return Ok(done(turn));
                 }
             }
         }
         if turn.stop_reason.is_some() {
-            return Ok(turn.finish());
+            return Ok(done(turn));
         }
         bail!("a resposta de {service} terminou antes do fim da mensagem")
     }
@@ -551,6 +631,7 @@ struct StreamedTurn {
     blocks: Vec<Option<Value>>,
     partial_json: Vec<String>,
     stop_reason: Option<String>,
+    usage: Usage,
 }
 
 impl StreamedTurn {
@@ -616,14 +697,16 @@ impl StreamedTurn {
                     }
                 }
             }
+            "message_start" => self.usage.merge(&v["message"]["usage"]),
             "message_delta" => {
                 if let Some(reason) = v["delta"]["stop_reason"].as_str() {
                     self.stop_reason = Some(reason.to_string());
                 }
+                self.usage.merge(&v["usage"]);
             }
             "message_stop" => return Ok(true),
             "error" => bail!("{}", v["error"]["message"].as_str().unwrap_or(data)),
-            _ => {} // message_start, ping
+            _ => {} // ping
         }
         Ok(false)
     }
@@ -918,6 +1001,94 @@ fn file_tool_definitions() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn agent(backend: Backend) -> Agent {
+        let host = HostInfo {
+            id: "123456789".into(),
+            name: "pc".into(),
+            os: "Windows".into(),
+            root: "C:\\".into(),
+            shell: "powershell".into(),
+            screen: true,
+        };
+        let config = AgentConfig {
+            backend,
+            base_url: String::new(),
+            api_key: None,
+            model: DEFAULT_MODEL.into(),
+            effort: None,
+        };
+        Agent::new(config, &host)
+    }
+
+    fn screenshot_round(agent: &mut Agent, n: usize) {
+        let id = format!("toolu_{n}");
+        agent
+            .messages
+            .push(json!({ "role": "assistant", "content": [{ "type": "tool_use", "id": id, "name": "screenshot", "input": {} }] }));
+        agent.messages.push(
+            json!({ "role": "user", "content": [{ "type": "tool_result", "tool_use_id": id, "content": [
+            { "type": "text", "text": "Screenshot" },
+            { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": format!("img{n}") } },
+        ] }] }),
+        );
+    }
+
+    fn images(agent: &Agent) -> Vec<String> {
+        agent
+            .messages
+            .iter()
+            .flat_map(|m| m["content"].as_array().cloned().unwrap_or_default())
+            .flat_map(|r| r["content"].as_array().cloned().unwrap_or_default())
+            .filter(|p| p["type"] == "image")
+            .map(|p| p["source"]["data"].as_str().unwrap_or_default().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn old_screenshots_leave_the_api_history_in_batches() {
+        let mut api = agent(Backend::Anthropic);
+        for n in 0..7 {
+            screenshot_round(&mut api, n);
+        }
+        api.prune_old_screenshots();
+        assert_eq!(
+            images(&api).len(),
+            7,
+            "below keep + batch nothing changes, so the cache keeps hitting"
+        );
+        screenshot_round(&mut api, 7);
+        api.prune_old_screenshots();
+        assert_eq!(images(&api), ["img5", "img6", "img7"]);
+        let first = &api.messages[1]["content"][0]["content"];
+        assert_eq!(first[0]["text"], "Screenshot", "the caption stays");
+        assert_eq!(first[1], json!({ "type": "text", "text": PRUNED_SCREENSHOT }));
+
+        let mut proxy = agent(Backend::Proxy);
+        for n in 0..12 {
+            screenshot_round(&mut proxy, n);
+        }
+        proxy.prune_old_screenshots();
+        assert_eq!(images(&proxy).len(), 12, "the proxy's history is never rewritten");
+    }
+
+    #[test]
+    fn usage_comes_from_message_start_and_delta() {
+        let mut turn = StreamedTurn::default();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let start = r#"{"type":"message_start","message":{"usage":{"input_tokens":12,"cache_read_input_tokens":3000,"cache_creation_input_tokens":200,"output_tokens":1}}}"#;
+        let delta = r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":345}}"#;
+        turn.apply("message_start", start, &tx).unwrap();
+        turn.apply("message_delta", delta, &tx).unwrap();
+        let expected = Usage {
+            input: 12,
+            cache_read: 3000,
+            cache_write: 200,
+            output: 345,
+        };
+        assert_eq!(turn.usage, expected);
+        assert_eq!(turn.usage.total_input(), 3212);
+    }
 
     #[test]
     fn api_options_follow_what_each_model_accepts() {

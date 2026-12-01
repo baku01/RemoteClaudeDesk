@@ -47,7 +47,7 @@ async fn main() -> anyhow::Result<()> {
     let (session, info, _events) =
         controller::connect(&controller_node, &host_node.identity().id, |s| eprintln!("[controller] {s:?}")).await?;
     let mut config = AgentConfig::from_env();
-    config.model = std::env::args().nth(1).unwrap_or_else(|| "claude-haiku-4-5-20251001".into());
+    config.model = std::env::args().nth(1).unwrap_or_else(|| "claude-haiku-5-5".into());
     config.effort = None;
     let mut agent = Agent::new(config, &info);
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -60,6 +60,10 @@ async fn main() -> anyhow::Result<()> {
                 AgentEvent::ThinkingFinished => eprintln!("\n[/thinking]"),
                 AgentEvent::ToolStarted { name, input, .. } => eprintln!("\n[tool] {name} {input}"),
                 AgentEvent::ToolFinished { ok, output, .. } => eprintln!("[result ok={ok}] {}", output.lines().next().unwrap_or("")),
+                AgentEvent::Usage(u) => eprintln!(
+                    "\n[usage] input={} cache_read={} cache_write={} output={}",
+                    u.input, u.cache_read, u.cache_write, u.output
+                ),
             }
         }
     });

@@ -608,7 +608,7 @@ impl Workspace {
                     .child(format!("{} ({})", MODELS[self.model_ix], EFFORTS[self.effort_ix])),
             )
             .child(hint(if api {
-                "Cobrado por token na sua conta da Anthropic. O histórico vai com cache automático (relido a 10% do preço) e resultados grandes são cortados em ~12 mil tokens."
+                "Cobrado por token na sua conta da Anthropic. O histórico vai com cache automático (relido a 10% do preço), resultados grandes são cortados em ~12 mil tokens e só as 3 capturas de tela mais recentes ficam na conversa."
             } else {
                 "Usa a sua assinatura do Claude pelo Claude Code; o proxy comprime resultados grandes."
             }))
