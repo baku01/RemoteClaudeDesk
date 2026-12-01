@@ -65,6 +65,8 @@ impl Screen {
         std::thread::Builder::new()
             .name("rcd-screen".into())
             .spawn(move || {
+                #[cfg(windows)]
+                platform::dpi_aware();
                 let mut worker = Worker {
                     allowed,
                     ..Worker::default()

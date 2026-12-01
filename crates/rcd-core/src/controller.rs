@@ -12,7 +12,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::identity;
 use crate::net::{Node, PathKind, Progress};
-use crate::protocol::{read_frame, write_frame, HostInfo, Message, Op, PROTOCOL_VERSION};
+use crate::protocol::{read_frame, write_frame, Access, HostInfo, Message, Op, PROTOCOL_VERSION};
 use crate::tools::Outcome;
 
 /// Progress while connecting, for the UI.
@@ -124,6 +124,7 @@ pub async fn connect(
             next_id: AtomicU64::new(1),
             path: connected.path,
             code,
+            access: Mutex::new(Access::default()),
             conn: connected.conn,
             _endpoint: connected.endpoint,
         }),
@@ -140,6 +141,8 @@ struct Inner {
     next_id: AtomicU64,
     path: PathKind,
     code: String,
+    /// What Claude may do on the host; sent with every request and enforced there.
+    access: Mutex<Access>,
     conn: quinn::Connection,
     /// Keeps the birthday-paradox socket's endpoint (if that is the path) alive.
     _endpoint: Option<quinn::Endpoint>,
@@ -168,7 +171,16 @@ impl RemoteSession {
         &self.inner.code
     }
 
-    /// Runs `op` on the host.
+    /// The access mode for the next requests; takes effect from the next tool call.
+    pub fn set_access(&self, access: Access) {
+        *self.inner.access.lock().unwrap() = access;
+    }
+
+    pub fn access(&self) -> Access {
+        *self.inner.access.lock().unwrap()
+    }
+
+    /// Runs `op` on the host, under the current access mode.
     pub async fn call(&self, op: Op) -> Result<Outcome> {
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
@@ -176,7 +188,16 @@ impl RemoteSession {
             Some(pending) => pending.insert(id, tx),
             None => bail!("a sessão foi encerrada"),
         };
-        if self.inner.out.send(Message::Request { id, op }).is_err() {
+        if self
+            .inner
+            .out
+            .send(Message::Request {
+                id,
+                op,
+                access: self.access(),
+            })
+            .is_err()
+        {
             bail!("a sessão foi encerrada");
         }
         rx.await.map_err(|_| anyhow!("a sessão foi encerrada antes da resposta"))

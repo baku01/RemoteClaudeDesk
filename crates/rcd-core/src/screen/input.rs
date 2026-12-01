@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Result};
-use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard as _, Mouse as _, Settings};
+use enigo::{Axis, Button, Direction, Enigo, Key, Keyboard as _, Mouse as _, Settings};
 
 use crate::protocol::{MouseButton, ScrollDirection};
 
@@ -28,8 +28,25 @@ impl Input {
         Ok(Self { enigo })
     }
 
+    /// Puts the pointer at a screen position. On Windows through `SetCursorPos`: enigo 0.6.1
+    /// scales absolute moves to the primary monitor only (no `MOUSEEVENTF_VIRTUALDESK`), which
+    /// misses on a second monitor; `SetCursorPos` takes the same physical pixels (the screen
+    /// thread is per-monitor DPI aware) on any monitor, and posts the move apps react to.
+    fn pointer(&mut self, x: i32, y: i32) -> Result<()> {
+        #[cfg(windows)]
+        {
+            unsafe { windows::Win32::UI::WindowsAndMessaging::SetCursorPos(x, y) }.map_err(|e| anyhow!("moving the pointer: {e}"))?;
+            Ok(())
+        }
+        #[cfg(not(windows))]
+        {
+            self.enigo.move_mouse(x, y, enigo::Coordinate::Abs)?;
+            Ok(())
+        }
+    }
+
     pub fn click(&mut self, (x, y): (i32, i32), button: MouseButton, clicks: u32) -> Result<()> {
-        self.enigo.move_mouse(x, y, Coordinate::Abs)?;
+        self.pointer(x, y)?;
         pause(30);
         let button = match button {
             MouseButton::Left => Button::Left,
@@ -45,7 +62,7 @@ impl Input {
 
     /// Moves the pointer without clicking: hover menus, tooltips.
     pub fn move_to(&mut self, (x, y): (i32, i32)) -> Result<()> {
-        self.enigo.move_mouse(x, y, Coordinate::Abs)?;
+        self.pointer(x, y)?;
         Ok(())
     }
 
@@ -80,7 +97,7 @@ impl Input {
 
     pub fn scroll(&mut self, at: Option<(i32, i32)>, direction: ScrollDirection, amount: i32) -> Result<()> {
         if let Some((x, y)) = at {
-            self.enigo.move_mouse(x, y, Coordinate::Abs)?;
+            self.pointer(x, y)?;
             pause(30);
         }
         let amount = amount.clamp(1, 30);
@@ -97,7 +114,7 @@ impl Input {
 
     /// Press, move in steps (apps ignore a jump), release.
     pub fn drag(&mut self, from: (i32, i32), to: (i32, i32)) -> Result<()> {
-        self.enigo.move_mouse(from.0, from.1, Coordinate::Abs)?;
+        self.pointer(from.0, from.1)?;
         pause(50);
         self.enigo.button(Button::Left, Direction::Press)?;
         let steps = 12;
@@ -105,7 +122,7 @@ impl Input {
         for i in 1..=steps {
             let x = from.0 + (to.0 - from.0) * i / steps;
             let y = from.1 + (to.1 - from.1) * i / steps;
-            moved = self.enigo.move_mouse(x, y, Coordinate::Abs);
+            moved = self.pointer(x, y);
             if moved.is_err() {
                 break;
             }

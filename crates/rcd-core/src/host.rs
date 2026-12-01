@@ -373,20 +373,22 @@ async fn session(
     let reason = loop {
         tokio::select! {
             frame = read_frame(&mut rd) => match frame {
-                Ok(Some(Message::Request { id, op })) => {
+                Ok(Some(Message::Request { id, op, access })) => {
                     let activity_id = activity_ids.fetch_add(1, Ordering::Relaxed);
                     let summary = op.summary();
                     activity(activity_id, summary.clone(), ActivityState::Running);
                     let (root, out, events) = (config.root.clone(), out_tx.clone(), events.clone());
                     let screen = screen.clone();
                     tokio::spawn(async move {
-                        let outcome = if op.is_screen() {
+                        let outcome = if let Err(refusal) = crate::access::check(&op, access, &root) {
+                            Outcome::err(refusal)
+                        } else if op.is_screen() {
                             match screen {
                                 Some(s) => s.run(op).await,
                                 None => Outcome::err("the remote user did not allow screen control in this session"),
                             }
                         } else {
-                            tools::execute(op, &root).await
+                            tools::execute(op, &root, access).await
                         };
                         let state = if outcome.ok { ActivityState::Done } else { ActivityState::Failed };
                         let _ = events.send(HostEvent::Activity(Activity { id: activity_id, text: summary, state }));

@@ -46,10 +46,22 @@ xcap = "0.9.11"
 enigo = "0.6"
 image = { version = "0.25", default-features = false, features = ["png"] }
 
+# Searching the host's files (`grep`, `glob`) with ripgrep's own crates: .gitignore aware.
+ignore = "0.4"
+globset = "0.4"
+regex = "1"
+
+# Office documents (see `office`): workbooks read and written in place with formatting kept
+# (the crate goose's computer controller uses), Word edited directly in its XML so nothing
+# else in the file changes (same `zip` as umya), PDF text.
+umya-spreadsheet = "3"
+zip = { version = "8.6", default-features = false, features = ["deflate"] }
+pdf-extract = "0.12"
+
 [target.'cfg(windows)'.dependencies]
 # Same `windows` version as `uiautomation` and `xcap`, so their handle types are ours too.
 uiautomation = { version = "0.25", default-features = false, features = ["input", "pattern"] }
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_HiDpi"] }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_HiDpi", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = "0.10"

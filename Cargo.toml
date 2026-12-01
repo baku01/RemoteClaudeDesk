@@ -8,8 +8,15 @@ edition = "2021"
 license = "MIT"
 repository = "https://github.com/baku01/RemoteClaudeDesk"
 
-# Dependencies (GPUI is large) are built without debug info: a debug build stays a few GB
-# smaller, and backtraces through our own crates keep their line numbers.
+# Debug builds kept small, because `target/` grows by gigabytes otherwise:
+# - dependencies (GPUI is large) without debug info;
+# - our crates with line tables only, so backtraces still have line numbers;
+# - no incremental cache (`target/debug/incremental` reached 2.5 GB). Rebuilding only our
+#   two crates is slower by seconds, not minutes.
+[profile.dev]
+debug = "line-tables-only"
+incremental = false
+
 [profile.dev.package."*"]
 debug = false
 

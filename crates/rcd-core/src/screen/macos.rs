@@ -271,6 +271,8 @@ pub struct Tree {
     /// The app and the elements of the last read, in the order of the nodes it returned.
     last_app: Option<Element>,
     last: Vec<Element>,
+    /// Apps already asked for their full tree (see `read`).
+    woken: std::collections::HashSet<u32>,
 }
 
 impl Tree {
@@ -286,6 +288,7 @@ impl Tree {
             attributes: CFArray::from_CFTypes(&names),
             last_app: None,
             last: Vec::new(),
+            woken: Default::default(),
         })
     }
 
@@ -311,7 +314,28 @@ impl Tree {
         Ok((app, chosen))
     }
 
+    /// Electron and Chromium apps (VS Code, Slack, Teams, Discord, Chrome, WhatsApp) build their
+    /// accessibility tree only for assistive apps that ask, through `AXManualAccessibility`, as
+    /// Vimac and Hammerspoon do; otherwise their windows list next to nothing. The tree fills
+    /// in shortly after, so the first read of such an app waits and reads again.
+    /// (`AXEnhancedUserInterface` would do it too, but it slows down window animations.)
     pub fn read(&mut self, window: &WindowInfo) -> Result<(Vec<Node>, bool)> {
+        let first_time = self.woken.insert(window.pid);
+        if first_time {
+            if let Some(app) = Element::application(window.pid) {
+                if app.set("AXManualAccessibility", &CFBoolean::true_value().as_CFType()) {
+                    let (nodes, truncated) = self.walk(window)?;
+                    if nodes.len() > 10 {
+                        return Ok((nodes, truncated));
+                    }
+                    std::thread::sleep(Duration::from_millis(600));
+                }
+            }
+        }
+        self.walk(window)
+    }
+
+    fn walk(&mut self, window: &WindowInfo) -> Result<(Vec<Node>, bool)> {
         let (app, root) = self.window(window)?;
         self.last_app = Some(app);
         self.last.clear();

@@ -5,15 +5,18 @@
 //! - `agent`: the harness loop between the local Claude Code proxy and the remote session.
 //! - `net`: finding a computer by ID and connecting to it directly (LAN, IPv6, hole punching).
 
+pub mod access;
 pub mod agent;
 pub mod controller;
 pub mod discovery;
 pub mod host;
 pub mod identity;
 pub mod net;
+pub mod office;
 pub mod permissions;
 pub mod protocol;
 pub mod pty;
 pub mod screen;
+pub mod search;
 pub mod tools;
 pub mod update;

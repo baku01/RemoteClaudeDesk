@@ -393,7 +393,11 @@ impl Agent {
                     name: name.clone(),
                     input: input.clone(),
                 });
-                let outcome = run_tool(&name, &input, runner).await;
+                let outcome = if name == "todo" {
+                    todo(&input)
+                } else {
+                    run_tool(&name, &input, runner).await
+                };
                 let output = tools::truncate_middle(&outcome.output, self.config.max_result_chars());
                 let _ = events.send(AgentEvent::ToolFinished {
                     id: id.clone(),
@@ -587,6 +591,31 @@ impl Agent {
         }
         bail!("a resposta de {service} terminou antes do fim da mensagem")
     }
+}
+
+/// The `todo` tool runs here, not on the host: the list lives in the conversation, and its
+/// result is what the user sees.
+fn todo(input: &Value) -> Outcome {
+    let Some(items) = input["items"].as_array() else {
+        return Outcome::err("items must be a list of {content, status}");
+    };
+    let mut out = String::new();
+    for item in items {
+        let content = item["content"].as_str().unwrap_or_default().trim();
+        if content.is_empty() {
+            continue;
+        }
+        let mark = match item["status"].as_str() {
+            Some("done") => "[x]",
+            Some("in_progress") => "[>]",
+            _ => "[ ]",
+        };
+        out.push_str(&format!("{mark} {content}\n"));
+    }
+    if out.is_empty() {
+        out = "(empty list)".into();
+    }
+    Outcome::ok(out)
 }
 
 async fn run_tool(name: &str, input: &Value, runner: &dyn ToolRunner) -> Outcome {
@@ -793,6 +822,12 @@ pub fn system_prompt(host: &HostInfo, backend: Backend) -> String {
          Read a file before editing it, and prefer `edit` with an exact snippet over rewriting whole files. Interactive \
          programs (editors, pagers, prompts) cannot be driven through bash; use non-interactive flags. Everything you do \
          is shown live to the remote computer's owner, who can end the session at any time.\n\n\
+         Find things with grep and glob rather than reading or listing everything. Office files need no other \
+         program: read shows Word and PDF as text; xlsx_read/xlsx_write and docx_write read and change workbooks \
+         and documents in place.\n\n\
+         The person chooses an access mode (read only, changes in the working directory, or full access) and the \
+         remote computer enforces it. When a tool is refused because of it, do not look for a way around: say what \
+         you need and ask them to change the mode.\n\n\
          {results}\n\n\
          Reply in the language the user writes in.{screen}",
         results = match backend {
@@ -945,7 +980,7 @@ fn file_tool_definitions() -> Value {
     json!([
         {
             "name": "read",
-            "description": "Read a text file on the remote computer. Returns numbered lines (`N: text`). Without offset/limit it returns up to 2000 lines from the start; for large files, read a window with offset (1-based first line) and limit. Reading a directory lists it.",
+            "description": "Read a file on the remote computer. Returns numbered lines (`N: text`). Without offset/limit it returns up to 2000 lines from the start; for large files, read a window with offset (1-based first line) and limit. Reading a directory lists it. Word (.docx) and PDF files come back as their text (headings as #, table rows as | a | b |, PDF pages marked); a workbook (.xlsx) as its sheets and first rows, as xlsx_read does.",
             "input_schema": {
                 "type": "object",
                 "properties": {
@@ -1002,6 +1037,97 @@ fn file_tool_definitions() -> Value {
                 "properties": {
                     "path": { "type": "string", "description": "Directory path, absolute or relative to the working directory (default: the working directory)." }
                 }
+            }
+        },
+        {
+            "name": "grep",
+            "description": "Search file contents on the remote computer with a regular expression. Returns `path:line: text` for each match, paths relative to `path`. Skips hidden files, binary files and what .gitignore excludes. Much cheaper than reading files to find something.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "pattern": { "type": "string", "description": "Regular expression (Rust syntax), or plain text with literal." },
+                    "path": { "type": "string", "description": "Directory to search (default: the working directory)." },
+                    "include": { "type": "string", "description": "Only files matching this glob, such as *.rs or src/**/*.ts." },
+                    "literal": { "type": "boolean", "description": "Treat pattern as plain text." },
+                    "ignore_case": { "type": "boolean" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 1000, "description": "Maximum matches (default 100)." }
+                },
+                "required": ["pattern"]
+            }
+        },
+        {
+            "name": "glob",
+            "description": "Find files on the remote computer by name pattern, newest first. A pattern without / matches names in any folder (*.xlsx); with / it matches paths (src/**/*.rs). Skips hidden files and what .gitignore excludes.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "pattern": { "type": "string" },
+                    "path": { "type": "string", "description": "Directory to search (default: the working directory)." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 1000, "description": "Maximum paths (default 200)." }
+                },
+                "required": ["pattern"]
+            }
+        },
+        {
+            "name": "xlsx_read",
+            "description": "Read an Excel workbook (.xlsx, .xlsm) on the remote computer: its sheets with their used ranges, then the cells of a range, one line per row, each cell with its address (`B2: 31`; a formula as `C2: =B2*2 → 62`, with its last calculated value). Without range: the first 60 rows. With query: every cell containing that text, in all sheets or in `sheet`. Use the addresses to edit with xlsx_write.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "sheet": { "type": "string", "description": "Sheet name (default: the first)." },
+                    "range": { "type": "string", "description": "A1 notation: A1:F40, B2, or whole columns A:C." },
+                    "query": { "type": "string", "description": "Find the cells containing this text." }
+                },
+                "required": ["path"]
+            }
+        },
+        {
+            "name": "xlsx_write",
+            "description": "Set cells of an Excel workbook (.xlsx) on the remote computer and save it, keeping everything else (formatting, other sheets, charts). Creates the file, or the sheet, when missing. Values: text, numbers, true/false, formulas as \"=SUM(B2:B9)\" (prefer formulas to computed numbers so the sheet stays live), or null to clear. Formulas are calculated when the file is opened in Excel. If the workbook is open in Excel, close it first (or edit it on screen), or Excel may overwrite the change.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "sheet": { "type": "string", "description": "Sheet name (default: the first; created if missing)." },
+                    "cells": { "type": "object", "description": "Address to value, such as {\"A1\": \"Total\", \"B1\": \"=SUM(B2:B9)\", \"C3\": 12.5, \"D4\": null}.", "additionalProperties": true }
+                },
+                "required": ["path", "cells"]
+            }
+        },
+        {
+            "name": "docx_write",
+            "description": "Write a Word document (.docx) on the remote computer. create: a new file (never overwrites). append: add paragraphs at the end, in the document's own heading styles. replace: change text inside one paragraph, keeping the rest of the document (tables, images, formatting) untouched; read the document first and copy old_text exactly. In content, each line is a paragraph; # , ## , ### make headings and - makes a bullet.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "mode": { "enum": ["create", "append", "replace"] },
+                    "content": { "type": "string", "description": "The paragraphs to write, or for replace the new text (one line)." },
+                    "old_text": { "type": "string", "description": "For replace: text inside the one paragraph to change." }
+                },
+                "required": ["path", "mode", "content"]
+            }
+        },
+        {
+            "name": "todo",
+            "description": "Keep a short checklist for a task with several steps, shown to the user. Send the whole list each time, with each item's status; mark an item in_progress before starting it and done right after. Skip it for simple one-step tasks.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "items": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "content": { "type": "string" },
+                                "status": { "enum": ["pending", "in_progress", "done"] }
+                            },
+                            "required": ["content", "status"]
+                        }
+                    }
+                },
+                "required": ["items"]
             }
         }
     ])

@@ -28,6 +28,16 @@ use super::{MAX_CHILDREN, MAX_VISITED, MAX_WALK_TIME};
 /// once the dialog closes; the click has happened by then, so the session moves on.
 const INVOKE_WAIT: Duration = Duration::from_secs(2);
 
+/// Makes the calling thread per-monitor DPI aware: screen positions in physical pixels, the
+/// same for UI Automation's rectangles, `xcap`'s screenshots and `SetCursorPos`. Called first
+/// thing on the screen thread, so a screenshot and a click work before any window is read.
+pub fn dpi_aware() {
+    unsafe {
+        let _ =
+            windows::Win32::UI::HiDpi::SetThreadDpiAwarenessContext(windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+}
+
 pub struct Tree {
     automation: UIAutomation,
     cache: UICacheRequest,
@@ -37,14 +47,9 @@ pub struct Tree {
 }
 
 impl Tree {
-    /// Runs on the screen thread: COM (multithreaded) and per-monitor DPI awareness are set
-    /// for it, so rectangles come in the physical pixels the mouse and `xcap` use.
+    /// Runs on the screen thread, which is per-monitor DPI aware (`dpi_aware`), so rectangles
+    /// come in the physical pixels the mouse and `xcap` use.
     pub fn new() -> Result<Self> {
-        unsafe {
-            let _ = windows::Win32::UI::HiDpi::SetThreadDpiAwarenessContext(
-                windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
-            );
-        }
         let automation = UIAutomation::new().context("starting UI Automation")?;
         let cache = automation.create_cache_request()?;
         for property in [

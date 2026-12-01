@@ -41,6 +41,8 @@ pub enum Icon {
     Camera,
     Cursor,
     Maximize,
+    ShieldPen,
+    ShieldAlert,
 }
 
 const HEAD: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="black" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round">"#;
@@ -82,6 +84,8 @@ impl Icon {
             Icon::Camera => "camera",
             Icon::Cursor => "cursor",
             Icon::Maximize => "maximize",
+            Icon::ShieldPen => "shield-pen",
+            Icon::ShieldAlert => "shield-alert",
         }
     }
 
@@ -139,6 +143,13 @@ impl Icon {
             }
             Icon::Cursor => r#"<path d="M3.2 2.4l9.6 4.4-4.2 1.6-1.6 4.2z"/>"#,
             Icon::Maximize => r#"<path d="M2.5 6V2.5H6M10 2.5h3.5V6M13.5 10v3.5H10M6 13.5H2.5V10"/>"#,
+            // The access modes: read only is `Shield` (with a check).
+            Icon::ShieldPen => {
+                r#"<path d="M8 1.8l5.2 2v3.4M8 14.2c-2.9-1-5.2-3.2-5.2-6.4v-4L8 1.8"/><path d="M12.6 8.6l1.4 1.4-3.8 3.8H8.8v-1.4z"/>"#
+            }
+            Icon::ShieldAlert => {
+                r#"<path d="M8 1.8l5.2 2v4c0 3.2-2.3 5.4-5.2 6.4-2.9-1-5.2-3.2-5.2-6.4v-4z"/><path d="M8 5v3.4M8 10.6v.1"/>"#
+            }
         }
     }
 
@@ -151,7 +162,7 @@ impl Icon {
     }
 }
 
-const ALL: [Icon; 34] = [
+const ALL: [Icon; 36] = [
     Icon::Logo,
     Icon::Folder,
     Icon::FolderOpen,
@@ -186,6 +197,8 @@ const ALL: [Icon; 34] = [
     Icon::Camera,
     Icon::Cursor,
     Icon::Maximize,
+    Icon::ShieldPen,
+    Icon::ShieldAlert,
 ];
 
 pub struct Assets;

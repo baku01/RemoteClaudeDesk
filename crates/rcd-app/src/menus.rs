@@ -11,6 +11,7 @@ use crate::text_field::{TextField, TextFieldEvent};
 use crate::theme::{self, color};
 use crate::ui::{enter, menu_item, menu_title, popover};
 use crate::workspace::{ConnectState, Workspace, DEFAULT_EFFORT, EFFORTS, MODELS};
+use rcd_core::protocol::Access;
 
 actions!(remote_claude_desk, [ToggleEditor, ToggleFiles]);
 
@@ -38,6 +39,7 @@ impl Default for Panels {
 pub enum Menu {
     Model,
     Effort,
+    Access,
 }
 
 pub struct OpenMenu {
@@ -112,6 +114,7 @@ impl Workspace {
             Menu::Effort => std::iter::once(DEFAULT_EFFORT)
                 .chain((0..EFFORTS.len()).filter(|&i| i != DEFAULT_EFFORT))
                 .collect(),
+            Menu::Access => (0..Access::ALL.len()).collect(),
         }
     }
 
@@ -119,6 +122,7 @@ impl Workspace {
         match kind {
             Menu::Model => self.model_ix,
             Menu::Effort => self.effort_ix,
+            Menu::Access => Access::ALL.iter().position(|a| *a == self.access).unwrap_or(0),
         }
     }
 
@@ -145,7 +149,7 @@ impl Workspace {
         });
         match kind {
             Menu::Model => self.menus.model_filter.update(cx, |f, _| f.focus(window)),
-            Menu::Effort => window.focus(&self.menus.focus),
+            Menu::Effort | Menu::Access => window.focus(&self.menus.focus),
         }
         cx.notify();
     }
@@ -194,6 +198,13 @@ impl Workspace {
         match kind {
             Menu::Model => self.model_ix = choice,
             Menu::Effort => self.effort_ix = choice,
+            Menu::Access => {
+                self.access = Access::ALL[choice];
+                // From the next tool call on, even in the middle of a turn.
+                if let ConnectState::Connected(remote) = &self.connect {
+                    remote.session.set_access(self.access);
+                }
+            }
         }
         self.close_menu(window, cx);
     }
@@ -205,7 +216,7 @@ impl Workspace {
             "up" => self.menu_move(-1, cx),
             "down" => self.menu_move(1, cx),
             // In the model menu Enter reaches the filter field first, which submits.
-            "enter" if kind == Some(Menu::Effort) => self.menu_confirm(window, cx),
+            "enter" if matches!(kind, Some(Menu::Effort | Menu::Access)) => self.menu_confirm(window, cx),
             _ => return,
         }
         cx.stop_propagation();
@@ -222,6 +233,12 @@ impl Workspace {
                 Menu::Effort => div().flex().gap(px(6.)).child(EFFORTS[choice]).when(choice == DEFAULT_EFFORT, |d| {
                     d.child(div().text_color(color(theme::MUTED)).child("(padrão)"))
                 }),
+                Menu::Access => div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(icon(access_icon(Access::ALL[choice]), color(theme::MUTED)).size(px(13.)))
+                    .child(Access::ALL[choice].label()),
             };
             menu_item(("menu-item", pos), label, pos == menu.highlighted, choice == current)
                 .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
@@ -259,8 +276,29 @@ impl Workspace {
                     )
                     .child(menu_title("Claude (Proxy)")),
                 Menu::Effort => d.w(px(220.)).child(menu_title("Esforço de raciocínio")),
+                Menu::Access => d.w(px(250.)).child(menu_title("Acesso do Claude")),
             })
             .children(rows)
+            // What the highlighted mode means on this host (Windows cannot confine commands).
+            .when(kind == Menu::Access, |d| {
+                let os = match &self.connect {
+                    ConnectState::Connected(remote) => remote.info.os.clone(),
+                    _ => String::new(),
+                };
+                let shown = Access::ALL[entries.get(menu.highlighted).copied().unwrap_or(0)];
+                d.child(
+                    div()
+                        .mt(px(4.))
+                        .pt(px(6.))
+                        .px(px(8.))
+                        .pb(px(2.))
+                        .border_t_1()
+                        .border_color(color(theme::BORDER))
+                        .text_size(px(11.))
+                        .text_color(color(theme::DIM))
+                        .child(shown.description(&os)),
+                )
+            })
             .when(entries.is_empty(), |d| {
                 d.child(
                     div()
@@ -271,5 +309,14 @@ impl Workspace {
                 )
             });
         Some(enter(body, ("menu-enter", menu.id), 6.))
+    }
+}
+
+/// The shields of the access menu, as harnesses draw them.
+pub fn access_icon(access: Access) -> Icon {
+    match access {
+        Access::ReadOnly => Icon::Shield,
+        Access::WorkspaceWrite => Icon::ShieldPen,
+        Access::FullAccess => Icon::ShieldAlert,
     }
 }

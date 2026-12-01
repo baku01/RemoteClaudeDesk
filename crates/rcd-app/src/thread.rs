@@ -463,6 +463,13 @@ impl Workspace {
                             "Esforço de raciocínio (thinking)",
                             cx,
                         ))
+                        .child(self.render_composer_menu(
+                            Menu::Access,
+                            crate::menus::access_icon(self.access),
+                            self.access.label(),
+                            "O que o Claude pode fazer no computador remoto",
+                            cx,
+                        ))
                         .child(div().flex_1())
                         .child(
                             div()
@@ -497,6 +504,7 @@ impl Workspace {
         let id = match kind {
             Menu::Model => "composer-model",
             Menu::Effort => "composer-effort",
+            Menu::Access => "composer-access",
         };
         div()
             .relative()
@@ -883,6 +891,34 @@ fn render_tool(
                 .map(|op| op.summary().trim_start_matches("tela: ").to_string())
                 .unwrap_or_else(|_| input.to_string());
             (label, Some(glyph), what, None)
+        }
+        "grep" => (
+            "Buscar",
+            Some(Icon::Search),
+            format!("\"{}\" em {}", s("pattern"), or_dot(s("path"))),
+            None,
+        ),
+        "glob" => (
+            "Arquivos",
+            Some(Icon::Search),
+            format!("{} em {}", s("pattern"), or_dot(s("path"))),
+            None,
+        ),
+        "xlsx_read" | "xlsx_write" => {
+            let label = if name == "xlsx_read" { "Planilha" } else { "Editar planilha" };
+            let what = rcd_core::protocol::Op::from_tool_call(name, input)
+                .map(|op| op.summary().trim_start_matches("planilha ").to_string())
+                .unwrap_or_else(|_| path.clone());
+            // Binary files: the editor cannot show them.
+            (label, Some(Icon::File), what, None)
+        }
+        "docx_write" => ("Documento", Some(Icon::File), path.clone(), None),
+        "todo" => {
+            let items = input["items"].as_array().map_or(0, Vec::len);
+            let done = input["items"]
+                .as_array()
+                .map_or(0, |a| a.iter().filter(|i| i["status"] == "done").count());
+            ("Tarefas", Some(Icon::Check), format!("{done} de {items} feitas"), None)
         }
         other => (other, None, input.to_string(), None),
     };
@@ -1275,6 +1311,14 @@ fn output_block(
         frame = frame.child(expand_footer(ix, hidden, expanded, ws));
     }
     frame.into_any_element()
+}
+
+fn or_dot(path: String) -> String {
+    if path.is_empty() {
+        ".".into()
+    } else {
+        path
+    }
 }
 
 #[cfg(test)]

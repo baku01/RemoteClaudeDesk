@@ -30,8 +30,8 @@ flowchart TB
 3. O host mostra **Aceitar / Recusar** com o nome de quem pede, o tipo de caminho e um **código de
    verificação**, que aparece igual na tela do controlador. Nada roda antes do aceite.
 4. Aceito, o controlador vira o *harness* do proxy do Claude Code: o Claude roda na sua máquina, com
-   o seu login, e cada ferramenta que ele chama (`read`, `write`, `edit`, `bash`, `list`) executa no
-   host. O host vê tudo ao vivo no registro de atividade e pode **encerrar a sessão** a qualquer
+   o seu login, e cada ferramenta que ele chama (`read`, `write`, `edit`, `bash`, `list`, `grep`,
+   `glob` e as de Office) executa no host. O host vê tudo ao vivo no registro de atividade e pode **encerrar a sessão** a qualquer
    momento.
 
 **Proxy ou API da Anthropic.** No cartão "Claude" da tela inicial você escolhe onde o Claude roda:
@@ -56,6 +56,42 @@ As ferramentas seguem os nomes e formatos do DeepSeek Harness, então a compress
 de resultados do proxy funcionam. Quando o proxy comprime um resultado, ele guarda o original em
 `~/.claude-code-proxy/originals/` **na sua máquina**, e um `read` nesse caminho é atendido
 localmente.
+
+### Modos de acesso
+
+Quem controla escolhe, no menu ao lado do campo de mensagem, o que o Claude pode fazer, como nos
+*harnesses* (Codex, opencode). O modo vai em cada pedido e **o host aplica**, porque só ele
+resolve caminhos no próprio disco. Vale a partir da próxima ferramenta, mesmo no meio de um turno.
+
+| Modo | Arquivos | `bash` |
+|---|---|---|
+| **Somente leitura** | lê e pesquisa; nada é alterado | macOS: roda no *sandbox* do sistema sem poder escrever. Windows: bloqueado |
+| **Escrita na pasta** (padrão) | altera só dentro da pasta da sessão e da pasta temporária; links e `..` são resolvidos antes | macOS: mesmo *sandbox*, escrevendo só nessas pastas. Windows: **não fica preso** (não há *sandbox* equivalente), e o menu avisa |
+| **Acesso total** | sem restrição | sem restrição |
+
+O *sandbox* do macOS é o Seatbelt (`sandbox-exec`), o mesmo que o Codex usa. O perfil do shell do
+usuário roda uma vez fora dele só para ler o `PATH`. Em "Somente leitura" as ações na tela
+(`screen_act`) também são recusadas. O terminal interativo e o editor são da pessoa, não do
+Claude, e não passam pelo modo.
+
+### Busca e documentos do Office
+
+- `grep` e `glob`: busca em conteúdo e por nome com as bibliotecas do ripgrep, respeitando o
+  `.gitignore`. Mais barato do que ler arquivos inteiros.
+- `read` de um `.docx` ou `.pdf` devolve o texto (títulos como `#`, tabelas como `| a | b |`, páginas
+  do PDF marcadas); de um `.xlsx`, as abas e as primeiras linhas.
+- `xlsx_read`: abas com o intervalo usado, células de um intervalo com o endereço de cada uma
+  (`C2: =B2*2 → 62`, fórmula e último valor calculado) ou as células que contêm um texto.
+- `xlsx_write`: grava células por endereço (texto, número, verdadeiro/falso, fórmula ou vazio) e
+  mantém o resto da planilha (formatação, outras abas). Cria o arquivo ou a aba se faltar. As
+  fórmulas são calculadas quando o Excel ou o LibreOffice abrem o arquivo.
+- `docx_write`: cria um documento, acrescenta parágrafos (nos estilos de título do próprio
+  documento, inclusive os em português) ou troca um texto dentro de um parágrafo. Só o
+  `word/document.xml` muda: tabelas, imagens e o resto do arquivo são copiados como estão.
+- `todo`: uma lista de tarefas que o Claude mantém em trabalhos longos e que aparece na conversa.
+
+Nada disso precisa de Office ou Python no host. Gravações vão para um arquivo ao lado e são
+renomeadas por cima, então uma falha nunca deixa meio arquivo.
 
 ### Controle da tela (opcional)
 

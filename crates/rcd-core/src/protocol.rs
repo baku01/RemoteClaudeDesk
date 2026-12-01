@@ -8,8 +8,11 @@ use anyhow::{bail, Context as _, Result};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+pub use crate::access::Access;
+
 /// 2: QUIC with device keys instead of plain TCP. 3: screen control (`Op::Screen*`, images in
-/// responses, `HostInfo::screen`).
+/// responses, `HostInfo::screen`). 4: `open`/`move` screen actions, the access mode on every
+/// request, search and Office ops.
 pub const PROTOCOL_VERSION: u32 = 4;
 /// UDP port for sessions (QUIC) and NAT traversal; any free port if it is taken.
 pub const DEFAULT_PORT: u16 = 47800;
@@ -34,6 +37,8 @@ pub enum Message {
     Request {
         id: u64,
         op: Op,
+        /// The mode the person controlling chose; the host enforces it (see `access`).
+        access: Access,
     },
     PtyOpen {
         cols: u16,
@@ -139,6 +144,60 @@ pub enum Op {
         #[serde(default = "dot")]
         path: String,
     },
+    /// Lines matching a regular expression, in files under `path` (.gitignore respected).
+    Grep {
+        pattern: String,
+        #[serde(default = "dot")]
+        path: String,
+        /// Only files matching this glob, such as `*.rs` or `src/**/*.ts`.
+        #[serde(default)]
+        include: Option<String>,
+        /// `pattern` is plain text, not a regular expression.
+        #[serde(default)]
+        literal: bool,
+        #[serde(default)]
+        ignore_case: bool,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
+    /// Paths under `path` matching a glob such as `**/*.xlsx`.
+    Glob {
+        pattern: String,
+        #[serde(default = "dot")]
+        path: String,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
+    /// A workbook's sheets, a range of cells with their addresses and formulas, or the cells
+    /// containing `query`.
+    XlsxRead {
+        path: String,
+        #[serde(default)]
+        sheet: Option<String>,
+        /// A1 notation, such as `A1:F40`.
+        #[serde(default)]
+        range: Option<String>,
+        #[serde(default)]
+        query: Option<String>,
+    },
+    /// Sets cells by address (`"B2": 10`, `"C2": "=B2*2"`, `null` clears), creating the file
+    /// or the sheet when missing; everything else in the workbook is kept.
+    XlsxWrite {
+        path: String,
+        #[serde(default)]
+        sheet: Option<String>,
+        cells: std::collections::BTreeMap<String, serde_json::Value>,
+    },
+    /// Creates a Word document, appends to one, or replaces text in one paragraph.
+    DocxWrite {
+        path: String,
+        mode: DocxMode,
+        /// Paragraphs, one per line; `# `, `## `, `### ` make headings and `- ` bullets.
+        content: String,
+        /// For `replace`: text inside the one paragraph to change.
+        #[serde(default)]
+        old_text: Option<String>,
+    },
     /// For the controller's file viewer, never offered to Claude: the file as it is.
     ReadRaw {
         path: String,
@@ -234,6 +293,14 @@ pub enum ScreenAction {
     },
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DocxMode {
+    Create,
+    Append,
+    Replace,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum MouseButton {
@@ -261,7 +328,21 @@ fn three() -> i32 {
 }
 
 /// The ops Claude may call; the viewer-only ones are not tools.
-pub const TOOL_NAMES: [&str; 8] = ["read", "write", "edit", "bash", "list", "screen_state", "screenshot", "screen_act"];
+pub const TOOL_NAMES: [&str; 13] = [
+    "read",
+    "write",
+    "edit",
+    "bash",
+    "list",
+    "grep",
+    "glob",
+    "xlsx_read",
+    "xlsx_write",
+    "docx_write",
+    "screen_state",
+    "screenshot",
+    "screen_act",
+];
 
 impl Op {
     /// Sees or uses the host's screen: allowed only when its user said so.
@@ -304,6 +385,30 @@ impl Op {
             Op::Edit { path, .. } => format!("edit {path}"),
             Op::Bash { command, .. } => format!("$ {}", first_line(command)),
             Op::List { path } => format!("list {path}"),
+            Op::Grep { pattern, path, .. } => format!("grep \"{}\" em {path}", first_line(pattern)),
+            Op::Glob { pattern, path, .. } => format!("glob {pattern} em {path}"),
+            Op::XlsxRead { path, sheet, range, query } => {
+                let mut s = format!("planilha {path}");
+                if let Some(sheet) = sheet {
+                    s.push_str(&format!(" [{sheet}]"));
+                }
+                if let Some(range) = range {
+                    s.push_str(&format!(" {range}"));
+                }
+                if let Some(q) = query {
+                    s.push_str(&format!(" procurou \"{q}\""));
+                }
+                s
+            }
+            Op::XlsxWrite { path, cells, .. } => format!("planilha {path}: {} célula(s)", cells.len()),
+            Op::DocxWrite { path, mode, .. } => {
+                let verb = match mode {
+                    DocxMode::Create => "criou",
+                    DocxMode::Append => "acrescentou em",
+                    DocxMode::Replace => "substituiu texto em",
+                };
+                format!("documento: {verb} {path}")
+            }
             Op::ReadRaw { path } => format!("open {path}"),
             Op::ListEntries { path } => format!("browse {path}"),
             Op::ScreenState { window, query } => match (window, query) {
@@ -439,6 +544,7 @@ mod tests {
                     new_string: "y".into(),
                     replace_all: false,
                 },
+                access: Access::WorkspaceWrite,
             },
         ];
         let mut buf = Vec::new();

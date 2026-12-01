@@ -14,7 +14,7 @@ use rcd_core::controller::{self, ConnectStatus, RemoteSession, SessionEvent};
 use rcd_core::host::{self, Activity, ConnectionRequest, HostConfig, HostEvent, HostHandle};
 use rcd_core::identity::{self, recent_hosts, Identity};
 use rcd_core::net::{NetConfig, NetStatus, Node, PathKind};
-use rcd_core::protocol::{HostInfo, Op, DEFAULT_PORT, DISCOVERY_PORT};
+use rcd_core::protocol::{Access, HostInfo, Op, DEFAULT_PORT, DISCOVERY_PORT};
 use rcd_core::tools::Outcome;
 use tokio::sync::mpsc;
 
@@ -150,6 +150,8 @@ pub struct Workspace {
     pub connect: ConnectState,
     pub model_ix: usize,
     pub effort_ix: usize,
+    /// What Claude may do on the host (the access menu); kept across sessions.
+    pub access: Access,
     pub id_copied: bool,
     pub _id_copied_reset: Option<Task<()>>,
     pub title_bar_pressed: bool,
@@ -258,6 +260,7 @@ impl Workspace {
             connect: ConnectState::Idle { error: None },
             model_ix,
             effort_ix,
+            access: Access::default(),
             id_copied: false,
             _id_copied_reset: None,
             title_bar_pressed: false,
@@ -796,6 +799,7 @@ impl Workspace {
                 }
             }
         });
+        session.set_access(self.access);
         let (agent_tx, agent_rx) = mpsc::unbounded_channel();
         let mut config = self.claude_config();
         config.model = MODELS[self.model_ix].into();

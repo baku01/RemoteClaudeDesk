@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use tokio::io::AsyncReadExt;
 
-use crate::protocol::{Image, Op};
+use crate::protocol::{Access, Image, Op};
 
 const DEFAULT_READ_LIMIT: usize = 2000;
 const MAX_LINE_CHARS: usize = 2000;
@@ -49,9 +49,55 @@ impl Outcome {
 
 /// Runs `op` with relative paths resolved against `root`. Screen ops need the session's
 /// `screen::Screen` and are answered by `host` instead.
-pub async fn execute(op: Op, root: &Path) -> Outcome {
+/// Runs `op` if `access` allows it (see `access::check`).
+pub async fn execute(op: Op, root: &Path, access: Access) -> Outcome {
+    if let Err(refusal) = crate::access::check(&op, access, root) {
+        return Outcome::err(refusal);
+    }
     match op {
         Op::Read { path, offset, limit } => read(&resolve(root, &path), offset, limit).await,
+        Op::Grep {
+            pattern,
+            path,
+            include,
+            literal,
+            ignore_case,
+            limit,
+        } => {
+            let dir = resolve(root, &path);
+            blocking(move || {
+                let q = crate::search::GrepQuery {
+                    pattern: &pattern,
+                    include: include.as_deref(),
+                    literal,
+                    ignore_case,
+                    limit,
+                };
+                crate::search::grep(&dir, &q)
+            })
+            .await
+        }
+        Op::Glob { pattern, path, limit } => {
+            let dir = resolve(root, &path);
+            blocking(move || crate::search::glob(&dir, &pattern, limit)).await
+        }
+        Op::XlsxRead { path, sheet, range, query } => {
+            let path = resolve(root, &path);
+            blocking(move || crate::office::xlsx_read(&path, sheet.as_deref(), range.as_deref(), query.as_deref())).await
+        }
+        Op::XlsxWrite { path, sheet, cells } => {
+            let path = resolve(root, &path);
+            blocking(move || crate::office::xlsx_write(&path, sheet.as_deref(), &cells)).await
+        }
+        Op::DocxWrite {
+            path,
+            mode,
+            content,
+            old_text,
+        } => {
+            let path = resolve(root, &path);
+            blocking(move || crate::office::docx_write(&path, mode, &content, old_text.as_deref())).await
+        }
         Op::Write { path, content } => write(&resolve(root, &path), &content).await,
         Op::Edit {
             path,
@@ -59,13 +105,22 @@ pub async fn execute(op: Op, root: &Path) -> Outcome {
             new_string,
             replace_all,
         } => edit(&resolve(root, &path), &old_string, &new_string, replace_all).await,
-        Op::Bash { command, timeout_ms } => bash(&command, root, timeout_ms).await,
+        Op::Bash { command, timeout_ms } => bash(&command, root, timeout_ms, access).await,
         Op::List { path } => list(&resolve(root, &path)).await,
         Op::ReadRaw { path } => read_raw(&resolve(root, &path)).await,
         Op::ListEntries { path } => list_entries(&resolve(root, &path)).await,
         Op::ScreenState { .. } | Op::Screenshot { .. } | Op::ScreenAct { .. } => {
             Outcome::err("screen control is not available in this session")
         }
+    }
+}
+
+/// File work that blocks (parsing a workbook, walking a tree) off the async threads.
+async fn blocking(work: impl FnOnce() -> anyhow::Result<String> + Send + 'static) -> Outcome {
+    match tokio::task::spawn_blocking(work).await {
+        Ok(Ok(text)) => Outcome::ok(text),
+        Ok(Err(e)) => Outcome::err(format!("{e:#}")),
+        Err(e) => Outcome::err(format!("the operation failed: {e}")),
     }
 }
 
@@ -129,14 +184,26 @@ pub async fn read(path: &Path, offset: Option<usize>, limit: Option<usize>) -> O
         Ok(_) => {}
         Err(e) => return Outcome::err(format!("cannot read {}: {e}", path.display())),
     }
-    let bytes = match tokio::fs::read(path).await {
-        Ok(b) => b,
-        Err(e) => return Outcome::err(format!("cannot read {}: {e}", path.display())),
+    // Workbooks, Word and PDF as text, paged like any file.
+    let owned = path.to_path_buf();
+    let office = tokio::task::spawn_blocking(move || crate::office::text_of(&owned))
+        .await
+        .ok()
+        .flatten();
+    let text: String = match office {
+        Some(Ok(text)) => text,
+        Some(Err(e)) => return Outcome::err(format!("{e:#}")),
+        None => {
+            let bytes = match tokio::fs::read(path).await {
+                Ok(b) => b,
+                Err(e) => return Outcome::err(format!("cannot read {}: {e}", path.display())),
+            };
+            if bytes[..bytes.len().min(8192)].contains(&0) {
+                return Outcome::err(format!("{} is a binary file ({} bytes)", path.display(), bytes.len()));
+            }
+            String::from_utf8_lossy(&bytes).into_owned()
+        }
     };
-    if bytes[..bytes.len().min(8192)].contains(&0) {
-        return Outcome::err(format!("{} is a binary file ({} bytes)", path.display(), bytes.len()));
-    }
-    let text = String::from_utf8_lossy(&bytes);
     // Lines are shown without their \r; `edit` maps LF snippets back onto CRLF files.
     let lines: Vec<&str> = text.lines().collect();
     let total = lines.len();
@@ -251,8 +318,81 @@ fn unix_shell() -> String {
     })
 }
 
-fn shell_command(command: &str) -> tokio::process::Command {
-    if cfg!(windows) {
+/// macOS's sandbox (Seatbelt, as Codex uses it): everything as usual except writing files, which
+/// is limited to the terminal devices and, for `WorkspaceWrite`, the session folder and the
+/// temporary folders. Later rules win, so the allows below override the deny.
+const SEATBELT_PROFILE: &str = r#"(version 1)
+(allow default)
+(deny file-write*)
+(allow file-write* (literal "/dev/null") (literal "/dev/zero") (regex #"^/dev/(tty|fd/|ptmx|ttys|dtracehelper)"))
+"#;
+const SEATBELT_WORKSPACE: &str = r#"(allow file-write* (subpath (param "ROOT")) (subpath (param "TMP")) (subpath "/private/tmp"))
+"#;
+
+/// The environment the user's login shell sets up (PATH from the profile, mainly), read once.
+static LOGIN_ENV: std::sync::OnceLock<Option<Vec<(String, String)>>> = std::sync::OnceLock::new();
+
+/// Runs the login shell once, unconfined (it is the user's own profile, not a command from
+/// Claude), and keeps its environment; `None` if that fails, and commands then run with the
+/// app's environment.
+fn login_env() -> Option<Vec<(String, String)>> {
+    const MARK: &str = "\0RCD-ENV\0";
+    let mut child = std::process::Command::new(unix_shell())
+        .args(["-lc", "printf '\\0RCD-ENV\\0'; env -0"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut out = Vec::new();
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        use std::io::Read as _;
+        let _ = stdout.read_to_end(&mut out);
+        out
+    });
+    let started = std::time::Instant::now();
+    while child.try_wait().ok()?.is_none() {
+        if started.elapsed() > Duration::from_secs(10) {
+            let _ = child.kill();
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let out = String::from_utf8_lossy(&reader.join().ok()?).into_owned();
+    let (_, vars) = out.split_once(MARK)?;
+    let env: Vec<(String, String)> = vars
+        .split('\0')
+        .filter_map(|kv| kv.split_once('='))
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    env.iter().any(|(k, _)| k == "PATH").then_some(env)
+}
+
+fn shell_command(command: &str, cwd: &Path, access: Access) -> tokio::process::Command {
+    if cfg!(target_os = "macos") && access < Access::FullAccess {
+        let mut profile = SEATBELT_PROFILE.to_string();
+        let mut c = tokio::process::Command::new("/usr/bin/sandbox-exec");
+        if access == Access::WorkspaceWrite {
+            profile.push_str(SEATBELT_WORKSPACE);
+            let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+            // The user's temporary folder's parent also holds its caches (`.../C`).
+            let tmp = real(&std::env::temp_dir());
+            let tmp = tmp
+                .parent()
+                .filter(|p| p.starts_with("/private/var/folders"))
+                .map_or(tmp.clone(), Path::to_path_buf);
+            c.arg("-D").arg(format!("ROOT={}", real(cwd).display()));
+            c.arg("-D").arg(format!("TMP={}", tmp.display()));
+        }
+        // Not a login shell: the profile ran once, outside (`login_env`), so whatever it writes
+        // (pyenv's shims, history) does not fail into every command's output.
+        c.arg("-p").arg(profile).arg(unix_shell()).args(["-c", command]);
+        if let Some(env) = LOGIN_ENV.get().and_then(Option::as_ref) {
+            c.env_clear().envs(env.iter().map(|(k, v)| (k, v)));
+        }
+        c
+    } else if cfg!(windows) {
         let mut c = tokio::process::Command::new("powershell.exe");
         c.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command]);
         // The app has no console; without this every command would flash a console window.
@@ -302,12 +442,16 @@ impl Drop for Drain {
     }
 }
 
-pub async fn bash(command: &str, cwd: &Path, timeout_ms: Option<u64>) -> Outcome {
+pub async fn bash(command: &str, cwd: &Path, timeout_ms: Option<u64>, access: Access) -> Outcome {
     let timeout = timeout_ms
         .map(Duration::from_millis)
         .unwrap_or(DEFAULT_BASH_TIMEOUT)
         .min(MAX_BASH_TIMEOUT);
-    let mut cmd = shell_command(command);
+    if cfg!(target_os = "macos") && access < Access::FullAccess && LOGIN_ENV.get().is_none() {
+        let env = tokio::task::spawn_blocking(login_env).await.ok().flatten();
+        let _ = LOGIN_ENV.set(env);
+    }
+    let mut cmd = shell_command(command, cwd, access);
     cmd.current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -426,7 +570,8 @@ mod tests {
                     path: "sub/a.txt".into(),
                     content: "one\ntwo\ntwo\n".into()
                 },
-                root
+                root,
+                Access::FullAccess
             )
             .await
             .ok
@@ -439,6 +584,7 @@ mod tests {
                 limit: None,
             },
             root,
+            Access::FullAccess,
         )
         .await;
         assert!(r.ok);
@@ -456,6 +602,7 @@ mod tests {
                 limit: Some(1),
             },
             root,
+            Access::FullAccess,
         )
         .await;
         assert!(
@@ -474,6 +621,7 @@ mod tests {
                 replace_all: false,
             },
             root,
+            Access::FullAccess,
         )
         .await;
         assert!(!ambiguous.ok);
@@ -485,14 +633,15 @@ mod tests {
                     new_string: "2".into(),
                     replace_all: true
                 },
-                root
+                root,
+                Access::FullAccess
             )
             .await
             .ok
         );
         assert_eq!(std::fs::read_to_string(root.join("sub/a.txt")).unwrap(), "one\n2\n2\n");
 
-        let listing = execute(Op::List { path: ".".into() }, root).await;
+        let listing = execute(Op::List { path: ".".into() }, root, Access::FullAccess).await;
         assert!(listing.output.contains("  sub/\n"), "{}", listing.output);
     }
 
@@ -514,11 +663,35 @@ mod tests {
         } else {
             "echo hi; echo oops >&2; exit 3"
         };
-        let r = bash(cmd, dir.path(), None).await;
+        let r = bash(cmd, dir.path(), None, Access::FullAccess).await;
         assert!(!r.ok);
         assert!(r.output.starts_with("hi"), "{}", r.output);
         assert!(r.output.contains("[stderr]"), "{}", r.output);
         assert!(r.output.ends_with("[exit code 3]"), "{}", r.output);
+    }
+
+    /// The sandbox keeps writes in the session folder, or blocks them all in read-only mode.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn bash_is_confined_on_macos() {
+        let root = crate::access::test_dir();
+        let outside = crate::access::test_dir();
+        let target = outside.path().join("escaped.txt");
+        let cmd = format!("echo in > inside.txt; echo out > '{}'; cat inside.txt", target.display());
+
+        let r = bash(&cmd, root.path(), None, Access::WorkspaceWrite).await;
+        assert!(root.path().join("inside.txt").exists(), "{}", r.output);
+        assert!(!target.exists(), "wrote outside the folder: {}", r.output);
+        assert!(r.output.contains("not permitted"), "{}", r.output);
+
+        std::fs::remove_file(root.path().join("inside.txt")).unwrap();
+        let r = bash(&cmd, root.path(), None, Access::ReadOnly).await;
+        assert!(!root.path().join("inside.txt").exists(), "{}", r.output);
+        let r = bash("ls", root.path(), None, Access::ReadOnly).await;
+        assert!(r.ok, "reading still works: {}", r.output);
+
+        let r = bash(&cmd, root.path(), None, Access::FullAccess).await;
+        assert!(target.exists(), "{}", r.output);
     }
 
     /// A program left running holds the pipes; the command still ends when its shell does.
@@ -527,7 +700,7 @@ mod tests {
     async fn bash_returns_when_a_started_program_keeps_running() {
         let dir = tempfile::tempdir().unwrap();
         let started = std::time::Instant::now();
-        let r = bash("sleep 30 & echo started", dir.path(), Some(20_000)).await;
+        let r = bash("sleep 30 & echo started", dir.path(), Some(20_000), Access::FullAccess).await;
         assert!(started.elapsed() < Duration::from_secs(5), "took {:?}", started.elapsed());
         assert!(r.ok, "{}", r.output);
         assert!(r.output.starts_with("started"), "{}", r.output);
