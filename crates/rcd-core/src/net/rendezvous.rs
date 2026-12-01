@@ -135,8 +135,14 @@ pub struct Rendezvous {
 
 impl Rendezvous {
     /// `bootstrap` overrides the public bootstrap nodes (tests use a local testnet).
+    ///
+    /// Always an ephemeral port. Without one, mainline first tries 0.0.0.0:6881, and Windows lets
+    /// that wildcard bind succeed next to another socket's 127.0.0.1:6881 (a testnet node, a
+    /// BitTorrent client): the more specific socket then gets every reply sent to us, and this
+    /// client never hears the DHT.
     pub fn start(bootstrap: Option<&[String]>) -> Result<Self> {
         let mut builder = mainline::Dht::builder();
+        builder.port(0);
         if let Some(nodes) = bootstrap {
             builder.bootstrap(nodes);
         }
