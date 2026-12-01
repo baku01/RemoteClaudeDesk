@@ -9,7 +9,7 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -20,6 +20,8 @@ use tokio::task::JoinHandle;
 use crate::net::{self, Node, PathKind};
 use crate::protocol::{read_frame, write_frame, HostInfo, Message, PROTOCOL_VERSION};
 use crate::pty::Pty;
+use crate::screen::Screen;
+use crate::tools::Outcome;
 use crate::{identity, tools};
 
 /// How long a connection request waits for the host's user before it is rejected.
@@ -45,7 +47,11 @@ pub enum HostEvent {
         client_name: String,
         peer: SocketAddr,
         path: PathKind,
+        /// The user allowed Claude to see and use the screen.
+        screen: bool,
     },
+    /// Screen control was switched off during the session (`HostHandle::stop_screen`).
+    ScreenStopped,
     Activity(Activity),
     SessionEnded {
         reason: String,
@@ -78,20 +84,28 @@ pub struct ConnectionRequest {
     /// Must match the code on the controller's screen; a different one means someone is in
     /// the middle.
     pub code: String,
-    decision: oneshot::Sender<bool>,
+    decision: oneshot::Sender<Decision>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Decision {
+    Reject,
+    Accept { screen: bool },
 }
 
 impl ConnectionRequest {
-    pub fn accept(self) {
-        let _ = self.decision.send(true);
+    /// `screen`: also let Claude see the screen and use the mouse and keyboard.
+    pub fn accept(self, screen: bool) {
+        let _ = self.decision.send(Decision::Accept { screen });
     }
     pub fn reject(self) {
-        let _ = self.decision.send(false);
+        let _ = self.decision.send(Decision::Reject);
     }
 }
 
 enum HostCommand {
     EndSession,
+    StopScreen,
 }
 
 /// Controls a running host. Dropping it stops listening and ends any session.
@@ -103,6 +117,12 @@ pub struct HostHandle {
 impl HostHandle {
     pub fn end_session(&self) {
         let _ = self.commands.send(HostCommand::EndSession);
+    }
+
+    /// Takes back the screen for the rest of the session; a running batch of actions stops
+    /// before its next step.
+    pub fn stop_screen(&self) {
+        let _ = self.commands.send(HostCommand::StopScreen);
     }
 }
 
@@ -169,8 +189,8 @@ async fn run(
     let host_key = node.identity().public_key();
 
     let activity_ids = Arc::new(AtomicU64::new(1));
-    // The connection being approved or in session, and how to end it.
-    let mut current: Option<(AbortOnDrop, mpsc::UnboundedSender<()>)> = None;
+    // The connection being approved or in session, and where its commands go.
+    let mut current: Option<(AbortOnDrop, mpsc::UnboundedSender<HostCommand>)> = None;
     let busy = Arc::new(Mutex::new(false));
 
     loop {
@@ -202,9 +222,9 @@ async fn run(
                 current = Some((AbortOnDrop(task), end_tx));
             }
             command = commands.recv() => match command {
-                Some(HostCommand::EndSession) => {
-                    if let Some((_, end)) = &current {
-                        let _ = end.send(());
+                Some(command) => {
+                    if let Some((_, session)) = &current {
+                        let _ = session.send(command);
                     }
                 }
                 None => return Ok(()),
@@ -229,7 +249,7 @@ async fn handle_connection(
     host_key: [u8; 32],
     config: &HostConfig,
     events: &mpsc::UnboundedSender<HostEvent>,
-    end: mpsc::UnboundedReceiver<()>,
+    end: mpsc::UnboundedReceiver<HostCommand>,
     activity_ids: Arc<AtomicU64>,
 ) -> Result<()> {
     let Peer { conn, send, recv, key } = peer;
@@ -249,7 +269,7 @@ async fn session(
     host_key: [u8; 32],
     config: &HostConfig,
     events: &mpsc::UnboundedSender<HostEvent>,
-    mut end: mpsc::UnboundedReceiver<()>,
+    mut end: mpsc::UnboundedReceiver<HostCommand>,
     activity_ids: Arc<AtomicU64>,
 ) -> Result<()> {
     let peer = conn.remote_address();
@@ -291,21 +311,22 @@ async fn session(
         code: identity::verification_code(&host_key, &controller_key),
         decision: decision_tx,
     }));
-    let accepted = tokio::select! {
-        d = decision_rx => d.unwrap_or(false),
+    let decision = tokio::select! {
+        d = decision_rx => d.unwrap_or(Decision::Reject),
         // The controller sends nothing while waiting; anything here means it left.
         _ = read_frame(&mut rd) => {
             let _ = events.send(HostEvent::RequestWithdrawn { reason: format!("{client_name} cancelou o pedido") });
             return Ok(());
         }
-        _ = end.recv() => false,
+        // Only `EndSession` exists while asking: the stop-screen button belongs to a session.
+        _ = end.recv() => Decision::Reject,
         _ = tokio::time::sleep(APPROVAL_TIMEOUT) => {
             let _ = events.send(HostEvent::RequestWithdrawn { reason: "o pedido expirou sem resposta".into() });
             let _ = write_frame(&mut wr, &Message::Rejected { reason: "o pedido expirou sem resposta".into() }).await;
             return Ok(());
         }
     };
-    if !accepted {
+    let Decision::Accept { screen } = decision else {
         write_frame(
             &mut wr,
             &Message::Rejected {
@@ -314,7 +335,7 @@ async fn session(
         )
         .await?;
         return Ok(());
-    }
+    };
 
     let host = HostInfo {
         id: id.to_string(),
@@ -322,9 +343,18 @@ async fn session(
         os: identity::os_name(),
         root: config.root.display().to_string(),
         shell: tools::shell_name(),
+        screen,
     };
     write_frame(&mut wr, &Message::Accepted { host }).await?;
-    let _ = events.send(HostEvent::SessionStarted { client_name, peer, path });
+    let _ = events.send(HostEvent::SessionStarted {
+        client_name,
+        peer,
+        path,
+        screen,
+    });
+    // Cleared by `HostHandle::stop_screen`; the screen thread checks it before every step.
+    let screen_allowed = Arc::new(AtomicBool::new(screen));
+    let screen = screen.then(|| Screen::start(screen_allowed.clone()));
 
     // From here on, responses and terminal output are written by one task, in order.
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Message>();
@@ -348,11 +378,24 @@ async fn session(
                     let summary = op.summary();
                     activity(activity_id, summary.clone(), ActivityState::Running);
                     let (root, out, events) = (config.root.clone(), out_tx.clone(), events.clone());
+                    let screen = screen.clone();
                     tokio::spawn(async move {
-                        let outcome = tools::execute(op, &root).await;
+                        let outcome = if op.is_screen() {
+                            match screen {
+                                Some(s) => s.run(op).await,
+                                None => Outcome::err("the remote user did not allow screen control in this session"),
+                            }
+                        } else {
+                            tools::execute(op, &root).await
+                        };
                         let state = if outcome.ok { ActivityState::Done } else { ActivityState::Failed };
                         let _ = events.send(HostEvent::Activity(Activity { id: activity_id, text: summary, state }));
-                        let _ = out.send(Message::Response { id, ok: outcome.ok, output: outcome.output });
+                        let _ = out.send(Message::Response {
+                            id,
+                            ok: outcome.ok,
+                            output: outcome.output,
+                            image: outcome.image,
+                        });
                     });
                 }
                 Ok(Some(Message::PtyOpen { cols, rows })) => {
@@ -385,9 +428,21 @@ async fn session(
                 Ok(None) => break "o controlador desconectou".to_string(),
                 Err(e) => break format!("conexão perdida: {e:#}"),
             },
-            _ = end.recv() => {
-                let _ = out_tx.send(Message::Closed { reason: "o usuário remoto encerrou a sessão".into() });
-                break "sessão encerrada por você".to_string();
+            command = end.recv() => match command {
+                Some(HostCommand::StopScreen) => {
+                    if screen_allowed.swap(false, Ordering::SeqCst) {
+                        let _ = events.send(HostEvent::ScreenStopped);
+                        activity(
+                            activity_ids.fetch_add(1, Ordering::Relaxed),
+                            "controle da tela retirado".into(),
+                            ActivityState::Info,
+                        );
+                    }
+                }
+                Some(HostCommand::EndSession) | None => {
+                    let _ = out_tx.send(Message::Closed { reason: "o usuário remoto encerrou a sessão".into() });
+                    break "sessão encerrada por você".to_string();
+                }
             }
         }
     };

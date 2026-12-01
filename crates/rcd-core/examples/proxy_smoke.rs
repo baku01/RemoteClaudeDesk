@@ -37,7 +37,7 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn(async move {
         while let Some(ev) = host_events.recv().await {
             match ev {
-                HostEvent::Incoming(req) => req.accept(),
+                HostEvent::Incoming(req) => req.accept(false),
                 HostEvent::Activity(a) => eprintln!("[host] {:?} {}", a.state, a.text),
                 other => eprintln!("[host] {other:?}"),
             }

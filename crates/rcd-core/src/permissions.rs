@@ -5,6 +5,9 @@
 //!   prompts when the app first uses these, so `request_at_startup` uses each once. An app run
 //!   straight from Downloads is "translocated" (a read-only copy at a random path), which
 //!   breaks the permissions and the updater.
+//!   Screen control also needs Accessibility (read windows, mouse and keyboard) and Screen
+//!   Recording; those are only checked here, and asked for from the card's button, since
+//!   most hosts never allow screen control.
 //! - Windows: an inbound firewall rule, so LAN discovery and direct connections reach the app.
 //!   Windows asks on its own the first time the app listens; if that was dismissed, the rule
 //!   can be added with an administrator (UAC) prompt.
@@ -23,6 +26,9 @@ pub enum Action {
     OpenSettings(&'static str),
     /// Adds the Windows firewall rule (asks for administrator rights).
     AllowFirewall,
+    /// macOS: shows the Accessibility and Screen Recording prompts, which also list the app in
+    /// those settings pages.
+    AllowScreenControl,
 }
 
 impl Action {
@@ -30,6 +36,7 @@ impl Action {
         match self {
             Action::OpenSettings(_) => "Abrir Ajustes",
             Action::AllowFirewall => "Permitir no firewall",
+            Action::AllowScreenControl => "Permitir",
         }
     }
 }
@@ -61,6 +68,16 @@ pub fn request_at_startup() -> Vec<Issue> {
 pub fn run(action: Action) -> std::io::Result<()> {
     match action {
         Action::OpenSettings(url) => open_url(url),
+        Action::AllowScreenControl => {
+            #[cfg(target_os = "macos")]
+            {
+                macos::request_screen_control()
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                Ok(())
+            }
+        }
         Action::AllowFirewall => {
             #[cfg(windows)]
             {
@@ -71,6 +88,19 @@ pub fn run(action: Action) -> std::io::Result<()> {
                 Ok(())
             }
         }
+    }
+}
+
+/// Whether the app may read other apps' windows and send mouse and keyboard input. Only
+/// macOS asks; elsewhere this is always allowed.
+pub fn accessibility_allowed() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos::accessibility_allowed()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        true
     }
 }
 
@@ -123,7 +153,58 @@ mod macos {
                 action: Some(Action::OpenSettings(FILES_SETTINGS)),
             });
         }
+        let missing: Vec<&str> = [
+            (!accessibility_allowed()).then_some("Acessibilidade"),
+            (!unsafe { CGPreflightScreenCaptureAccess() }).then_some("Gravação de Tela"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        if !missing.is_empty() {
+            issues.push(Issue {
+                title: format!("Controle da tela (opcional): falta {}", missing.join(" e ")),
+                detail: "Só é preciso se você for deixar o Claude ver a tela e usar o mouse e o teclado deste Mac. \
+                         Depois de ativar em Privacidade e Segurança, reabra o app."
+                    .into(),
+                action: Some(Action::AllowScreenControl),
+            });
+        }
         issues
+    }
+
+    #[link(name = "ApplicationServices", kind = "framework")]
+    extern "C" {
+        fn AXIsProcessTrusted() -> bool;
+        fn AXIsProcessTrustedWithOptions(options: core_foundation::dictionary::CFDictionaryRef) -> bool;
+        static kAXTrustedCheckOptionPrompt: core_foundation::string::CFStringRef;
+    }
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGPreflightScreenCaptureAccess() -> bool;
+        fn CGRequestScreenCaptureAccess() -> bool;
+    }
+
+    pub fn accessibility_allowed() -> bool {
+        unsafe { AXIsProcessTrusted() }
+    }
+
+    /// macOS shows each prompt (and lists the app in Settings) only when asked this way.
+    pub fn request_screen_control() -> std::io::Result<()> {
+        use core_foundation::base::TCFType as _;
+        use core_foundation::boolean::CFBoolean;
+        use core_foundation::dictionary::CFDictionary;
+        use core_foundation::string::CFString;
+
+        if !accessibility_allowed() {
+            let key = unsafe { CFString::wrap_under_get_rule(kAXTrustedCheckOptionPrompt) };
+            let options = CFDictionary::from_CFType_pairs(&[(key, CFBoolean::true_value())]);
+            unsafe { AXIsProcessTrustedWithOptions(options.as_concrete_TypeRef()) };
+        }
+        if !unsafe { CGPreflightScreenCaptureAccess() } {
+            unsafe { CGRequestScreenCaptureAccess() };
+        }
+        Ok(())
     }
 
     fn folders() -> Vec<(&'static str, std::path::PathBuf)> {

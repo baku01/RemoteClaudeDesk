@@ -2,6 +2,7 @@
 //! selectable Markdown, interactive collapsible tool cards, connected welcome state, and an
 //! integrated composer with model & reasoning effort controls.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
@@ -43,6 +44,8 @@ pub enum ThreadItem {
         input: Value,
         state: ToolState,
         output: String,
+        /// The screenshot Claude was given (screen tools).
+        image: Option<Arc<gpui::Image>>,
         expanded: bool,
     },
     Notice {
@@ -533,9 +536,10 @@ fn render_item(ix: usize, item: &ThreadItem, ws: &WeakEntity<Workspace>, selecti
             input,
             state,
             output,
+            image,
             expanded,
             ..
-        } => render_tool(ix, name, input, *state, output, *expanded, ws, selection),
+        } => render_tool(ix, name, input, *state, output, image.as_ref(), *expanded, ws, selection),
     }
 }
 
@@ -786,6 +790,7 @@ fn render_tool(
     input: &Value,
     state: ToolState,
     output: &str,
+    image: Option<&Arc<gpui::Image>>,
     expanded: bool,
     ws: &WeakEntity<Workspace>,
     selection: &Entity<TextSelection>,
@@ -811,6 +816,18 @@ fn render_tool(
             let cmd = s("command");
             let first = cmd.lines().next().unwrap_or("").to_string();
             ("Comando", first, None)
+        }
+        "screen_state" | "screenshot" | "screen_act" => {
+            let badge = match name {
+                "screen_state" => "Tela",
+                "screenshot" => "Captura",
+                _ => "Ação na tela",
+            };
+            // The host's activity log line, without its "tela: " prefix.
+            let what = rcd_core::protocol::Op::from_tool_call(name, input)
+                .map(|op| op.summary().trim_start_matches("tela: ").to_string())
+                .unwrap_or_else(|_| input.to_string());
+            (badge, what, None)
         }
         other => (other, input.to_string(), None),
     };
@@ -908,6 +925,17 @@ fn render_tool(
         "edit" | "write" | "bash" => true,
         _ => expanded || (state == ToolState::Failed && !output.is_empty()),
     };
+
+    if let Some(picture) = image {
+        card = card.child(
+            div().p(px(8.)).border_t_1().border_color(color(theme::BORDER)).child(
+                gpui::img(picture.clone())
+                    .w_full()
+                    .h(px(if expanded { 520. } else { 260. }))
+                    .object_fit(gpui::ObjectFit::Contain),
+            ),
+        );
+    }
 
     if show_body {
         let mut body = div()

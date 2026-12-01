@@ -39,5 +39,20 @@ netdev = { version = "0.48", default-features = false, features = ["gateway"] }
 ed25519-dalek = "3"
 socket2 = { version = "0.6", features = ["all"] }
 
+# Seeing and using the host's screen (see `screen`): screenshots, mouse and keyboard, and
+# reading each platform's accessibility tree (UI Automation, AX) so Claude mostly works from
+# text instead of images.
+xcap = "0.9.11"
+enigo = "0.6"
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[target.'cfg(windows)'.dependencies]
+# Same `windows` version as `uiautomation` and `xcap`, so their handle types are ours too.
+uiautomation = { version = "0.25", default-features = false, features = ["input", "pattern"] }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_HiDpi"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = "0.10"
+
 [dev-dependencies]
 tempfile = "3"

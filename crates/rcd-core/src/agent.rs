@@ -73,6 +73,8 @@ pub enum AgentEvent {
         id: String,
         ok: bool,
         output: String,
+        /// The screenshot Claude was given, if any.
+        image: Option<crate::protocol::Image>,
     },
 }
 
@@ -111,7 +113,7 @@ impl Agent {
             config,
             client: reqwest::Client::new(),
             system: system_prompt(host),
-            tools: tool_definitions(),
+            tools: tool_definitions(host.screen),
             messages: Vec::new(),
         }
     }
@@ -172,8 +174,16 @@ impl Agent {
                     id: id.clone(),
                     ok: outcome.ok,
                     output: output.clone(),
+                    image: outcome.image.clone(),
                 });
-                let mut result = json!({ "type": "tool_result", "tool_use_id": id, "content": [{ "type": "text", "text": output }] });
+                let mut content = vec![json!({ "type": "text", "text": output })];
+                if let Some(image) = outcome.image {
+                    content.push(json!({
+                        "type": "image",
+                        "source": { "type": "base64", "media_type": image.media_type, "data": image.data },
+                    }));
+                }
+                let mut result = json!({ "type": "tool_result", "tool_use_id": id, "content": content });
                 if !outcome.ok {
                     result["is_error"] = json!(true);
                 }
@@ -290,10 +300,7 @@ async fn run_tool(name: &str, input: &Value, runner: &dyn ToolRunner) -> Outcome
     let op = match Op::from_tool_call(name, input) {
         Ok(op) => op,
         Err(e) => {
-            return Outcome {
-                ok: false,
-                output: format!("{e:#}"),
-            }
+            return Outcome::err(format!("{e:#}"));
         }
     };
     if let Op::Read { path, offset, limit } = &op {
@@ -303,10 +310,7 @@ async fn run_tool(name: &str, input: &Value, runner: &dyn ToolRunner) -> Outcome
     }
     match runner.run(op).await {
         Ok(outcome) => outcome,
-        Err(e) => Outcome {
-            ok: false,
-            output: format!("{e:#}"),
-        },
+        Err(e) => Outcome::err(format!("{e:#}")),
     }
 }
 
@@ -493,7 +497,8 @@ pub fn system_prompt(host: &HostInfo) -> String {
          is shown live to the remote computer's owner, who can end the session at any time.\n\n\
          Files under ~/.claude-code-proxy/originals/ are on the user's machine, not the remote one: open them only with \
          the read tool.\n\n\
-         Reply in the language the user writes in.",
+         Reply in the language the user writes in.{screen}",
+        screen = if host.screen { SCREEN_PROMPT } else { "" },
         name = host.name,
         id = crate::identity::format_id(&host.id),
         os = host.os,
@@ -502,9 +507,124 @@ pub fn system_prompt(host: &HostInfo) -> String {
     )
 }
 
-/// The tools offered to Claude. Names and formats follow DeepSeek Harness's, which the
-/// proxy knows how to compress (see `tools.rs`).
-pub fn tool_definitions() -> Value {
+/// Added when the host allowed screen control. Text first keeps it cheap: an element list is a
+/// few hundred tokens, a screenshot about 1,300, and every one stays in the conversation.
+const SCREEN_PROMPT: &str = "\n\n\
+    The remote computer's owner also allowed you to see its screen and use its mouse and keyboard, for \
+    programs that have no command line. Prefer bash when a command can do the job. For windows:\n\
+    - Start with screen_state: it lists the open windows and the numbered elements of the focused one, as \
+      text. Act on elements by number with screen_act, and batch the steps of one form into one call.\n\
+    - screen_act answers with what changed, so you rarely need to read the window again.\n\
+    - Take a screenshot only when the elements do not show what you need (games, canvases, images, apps \
+      that list nothing). Screenshots are costly; to read small text, zoom into a region of the last one \
+      instead of taking another.\n\
+    - Windows' administrator prompt (UAC) and the lock screen cannot be controlled: ask the remote owner \
+      to click Yes or unlock, and wait.\n\
+    - The owner may be using the computer too; do not fight for the mouse, and stop if asked.";
+
+/// The tools offered to Claude: the screen ones only when the host allowed them. Names and
+/// formats follow DeepSeek Harness's, which the proxy knows how to compress (see `tools.rs`).
+pub fn tool_definitions(screen: bool) -> Value {
+    let mut tools = file_tool_definitions();
+    if screen {
+        if let (Some(all), Value::Array(more)) = (tools.as_array_mut(), screen_tool_definitions()) {
+            all.extend(more);
+        }
+    }
+    tools
+}
+
+/// The screen tools; their inputs map onto `Op::ScreenState`, `Op::Screenshot` and
+/// `Op::ScreenAct` (`protocol::ScreenAction`).
+fn screen_tool_definitions() -> Value {
+    let target = json!({
+        "element": { "type": "integer", "description": "Element number from the latest screen_state." },
+        "x": { "type": "integer", "description": "x in the last screenshot (with y), when there is no element." },
+        "y": { "type": "integer" }
+    });
+    let with_target = |extra: Value| {
+        let mut props = target.clone();
+        if let (Some(p), Value::Object(e)) = (props.as_object_mut(), extra) {
+            p.extend(e);
+        }
+        props
+    };
+    json!([
+        {
+            "name": "screen_state",
+            "description": "List the open windows on the remote computer and the numbered elements (buttons, fields, checkboxes, menu items, text) of the focused window or of `window`. Cheap text; use it before acting. Numbers stay the same while an element is unchanged.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "window": { "type": "string", "description": "Part of the title or app name of the window to read (default: the focused one). Reading does not bring it to the front." },
+                    "query": { "type": "string", "description": "Only list elements whose name, role or value contains this." }
+                }
+            }
+        },
+        {
+            "name": "screenshot",
+            "description": "Picture of the remote screen (the one with the focused window), at most 1280x800. Costs about 1,300 tokens: use only when screen_state does not show what you need. With `region`, returns that part of the last screenshot at full resolution, to read small text cheaply.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "region": { "type": "array", "items": { "type": "integer" }, "minItems": 4, "maxItems": 4, "description": "[x1, y1, x2, y2] in the last screenshot." }
+                }
+            }
+        },
+        {
+            "name": "screen_act",
+            "description": "Act on the remote screen: the actions run in order, then it answers with the elements that changed in the focused window. Batch the steps of a form into one call. Targets are element numbers from screen_state (clicked through accessibility, so covered windows work and the pointer stays put), or x/y in the last screenshot (real mouse).",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "actions": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {
+                            "anyOf": [
+                                { "type": "object", "description": "Click an element or point.", "properties": with_target(json!({
+                                    "action": { "const": "click" },
+                                    "button": { "enum": ["left", "right", "middle"] },
+                                    "clicks": { "type": "integer", "minimum": 1, "maximum": 3, "description": "2 for a double click." }
+                                })), "required": ["action"] },
+                                { "type": "object", "description": "Type text (newlines press Enter); clicks `element` first when given.", "properties": {
+                                    "action": { "const": "type" },
+                                    "text": { "type": "string" },
+                                    "element": { "type": "integer" }
+                                }, "required": ["action", "text"] },
+                                { "type": "object", "description": "Press a key or combination: enter, tab, esc, ctrl+s, alt+f4, cmd+space (cmd/win = Command on macOS, Windows key on Windows).", "properties": {
+                                    "action": { "const": "key" },
+                                    "keys": { "type": "string" }
+                                }, "required": ["action", "keys"] },
+                                { "type": "object", "description": "Scroll, over an element or point if given.", "properties": with_target(json!({
+                                    "action": { "const": "scroll" },
+                                    "direction": { "enum": ["up", "down", "left", "right"] },
+                                    "amount": { "type": "integer", "minimum": 1, "maximum": 30, "description": "Wheel notches (default 3)." }
+                                })), "required": ["action", "direction"] },
+                                { "type": "object", "description": "Drag with the left button between two points of the last screenshot.", "properties": {
+                                    "action": { "const": "drag" },
+                                    "from": { "type": "array", "items": { "type": "integer" }, "minItems": 2, "maxItems": 2 },
+                                    "to": { "type": "array", "items": { "type": "integer" }, "minItems": 2, "maxItems": 2 }
+                                }, "required": ["action", "from", "to"] },
+                                { "type": "object", "description": "Bring the window whose title or app contains `window` to the front.", "properties": {
+                                    "action": { "const": "focus" },
+                                    "window": { "type": "string" }
+                                }, "required": ["action", "window"] },
+                                { "type": "object", "description": "Wait for the interface (installers, loading), at most 10000 ms.", "properties": {
+                                    "action": { "const": "wait" },
+                                    "ms": { "type": "integer", "minimum": 1, "maximum": 10000 }
+                                }, "required": ["action", "ms"] }
+                            ]
+                        }
+                    }
+                },
+                "required": ["actions"]
+            }
+        }
+    ])
+}
+
+fn file_tool_definitions() -> Value {
     json!([
         {
             "name": "read",

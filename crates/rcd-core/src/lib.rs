@@ -14,5 +14,6 @@ pub mod net;
 pub mod permissions;
 pub mod protocol;
 pub mod pty;
+pub mod screen;
 pub mod tools;
 pub mod update;

@@ -143,10 +143,35 @@ impl Workspace {
                     .child(
                         div()
                             .text_size(theme::UI_SMALL)
-                            .text_color(color(theme::MUTED))
-                            .child("Todas as ações aparecem ao vivo no registro de atividade abaixo."),
+                            .text_color(color(if self.hosting_screen { theme::YELLOW } else { theme::MUTED }))
+                            .child(if self.hosting_screen {
+                                "O Claude pode ver esta tela e usar o mouse e o teclado. Todas as ações aparecem no registro abaixo."
+                            } else {
+                                "Todas as ações aparecem ao vivo no registro de atividade abaixo."
+                            }),
                     ),
             )
+            .when(self.hosting_screen, |d| {
+                d.child(
+                    div()
+                        .id("banner-stop-screen")
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .px(px(12.))
+                        .h(px(30.))
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(color(theme::YELLOW))
+                        .text_color(color(theme::TEXT_BRIGHT))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(color(theme::BG)))
+                        .child(icon(Icon::Stop, color(theme::YELLOW)).size(px(13.)))
+                        .child("Retirar controle da tela")
+                        .on_click(cx.listener(|this, _, _, cx| this.stop_screen_control(cx))),
+                )
+            })
             .child(
                 div()
                     .id("banner-end-hosting")

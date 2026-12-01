@@ -2,6 +2,7 @@
 //! terminal), and the remote file tree, with resizable split panes. This module owns the state
 //! and the bridge between the Tokio side (host, session, agent) and GPUI.
 
+use std::sync::Arc;
 use std::time::Instant;
 
 use gpui::{
@@ -117,7 +118,11 @@ pub struct Workspace {
     pub permission_issues: Vec<rcd_core::permissions::Issue>,
     host: Option<HostHandle>,
     pub incoming: Option<ConnectionRequest>,
+    /// The approval dialog's "let Claude see and use the screen" box; off for every request.
+    pub approve_screen: bool,
     pub hosting: Option<String>,
+    /// The current session may see and use this computer's screen.
+    pub hosting_screen: bool,
     pub host_log: Vec<Activity>,
     pub host_error: Option<String>,
     pub recent_hosts: Vec<recent_hosts::RecentHost>,
@@ -208,7 +213,9 @@ impl Workspace {
             permission_issues: Vec::new(),
             host: None,
             incoming: None,
+            approve_screen: false,
             hosting: None,
+            hosting_screen: false,
             host_log: Vec::new(),
             host_error: None,
             recent_hosts,
@@ -448,16 +455,27 @@ impl Workspace {
                 if let Some(old) = self.incoming.replace(req) {
                     old.reject();
                 }
+                self.approve_screen = false;
                 window.activate_window();
             }
             HostEvent::RequestWithdrawn { reason } => {
                 self.incoming = None;
                 self.log_host(reason);
             }
-            HostEvent::SessionStarted { client_name, peer, path } => {
+            HostEvent::SessionStarted {
+                client_name,
+                peer,
+                path,
+                screen,
+            } => {
                 self.hosting = Some(format!("{client_name} ({})", path.label()));
+                self.hosting_screen = screen;
                 self.log_host(format!("{client_name} conectou de {} ({})", peer.ip().to_canonical(), path.label()));
+                if screen {
+                    self.log_host("o Claude pode ver a tela e usar o mouse e o teclado".into());
+                }
             }
+            HostEvent::ScreenStopped => self.hosting_screen = false,
             HostEvent::Activity(a) => {
                 if let Some(existing) = self.host_log.iter_mut().rev().find(|x| x.id == a.id) {
                     *existing = a;
@@ -470,6 +488,7 @@ impl Workspace {
             }
             HostEvent::SessionEnded { reason } => {
                 self.hosting = None;
+                self.hosting_screen = false;
                 self.log_host(reason);
             }
             HostEvent::Error(e) => self.host_error = Some(e),
@@ -493,11 +512,19 @@ impl Workspace {
     pub fn decide_incoming(&mut self, accept: bool, cx: &mut Context<Self>) {
         if let Some(req) = self.incoming.take() {
             if accept {
-                req.accept()
+                req.accept(self.approve_screen)
             } else {
                 self.log_host(format!("pedido de {} recusado", req.client_name));
                 req.reject()
             }
+        }
+        cx.notify();
+    }
+
+    /// Takes the screen back from Claude for the rest of the session.
+    pub fn stop_screen_control(&mut self, cx: &mut Context<Self>) {
+        if let Some(host) = &self.host {
+            host.stop_screen();
         }
         cx.notify();
     }
@@ -722,14 +749,8 @@ impl Workspace {
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             let outcome = match call.await {
                 Ok(Ok(o)) => o,
-                Ok(Err(e)) => Outcome {
-                    ok: false,
-                    output: format!("{e:#}"),
-                },
-                Err(e) => Outcome {
-                    ok: false,
-                    output: e.to_string(),
-                },
+                Ok(Err(e)) => Outcome::err(format!("{e:#}")),
+                Err(e) => Outcome::err(e.to_string()),
             };
             let _ = this.update(cx, |this, cx| {
                 done(this, outcome, cx);
@@ -878,10 +899,15 @@ impl Workspace {
                     input,
                     state: ToolState::Running,
                     output: String::new(),
+                    image: None,
                     expanded: false,
                 });
             }
-            AgentEvent::ToolFinished { id, ok, output } => {
+            AgentEvent::ToolFinished { id, ok, output, image } => {
+                // Decoded once here, not on every frame.
+                let picture = image
+                    .and_then(|i| i.bytes())
+                    .map(|png| Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, png)));
                 let found = remote.thread.rposition(|t| matches!(t, ThreadItem::Tool { id: i, .. } if *i == id));
                 if let Some(ix) = found {
                     remote.thread.update(ix, |item| {
@@ -890,11 +916,13 @@ impl Workspace {
                             input,
                             state,
                             output: out,
+                            image: shown,
                             ..
                         } = item
                         {
                             *state = if ok { ToolState::Done } else { ToolState::Failed };
                             *out = output;
+                            *shown = picture;
                             if ok && (name == "edit" || name == "write") {
                                 open = input["path"].as_str().map(String::from);
                                 refresh_tree = true;
@@ -1288,6 +1316,74 @@ impl Workspace {
             })
     }
 
+    /// The approval dialog's opt-in for screen control, with what it allows.
+    fn render_screen_option(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let on = self.approve_screen;
+        let missing_permission = on && !rcd_core::permissions::accessibility_allowed();
+        div()
+            .id("approve-screen")
+            .flex()
+            .items_start()
+            .gap(px(10.))
+            .px(px(12.))
+            .py(px(10.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(color(if on { theme::YELLOW } else { theme::BORDER }))
+            .cursor_pointer()
+            .hover(|s| s.bg(color(theme::BG)))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.approve_screen = !this.approve_screen;
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .flex_none()
+                    .mt(px(1.))
+                    .size(px(16.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(color(if on { theme::YELLOW } else { theme::BORDER_STRONG }))
+                    .when(on, |d| {
+                        d.bg(color(theme::YELLOW)).child(icon(Icon::Check, color(0x1b1d22)).size(px(12.)))
+                    }),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(color(theme::TEXT_BRIGHT))
+                            .child("Também permitir controlar a tela"),
+                    )
+                    .child(div().text_size(px(12.)).line_height(px(17.)).text_color(color(theme::MUTED)).child(
+                        "O Claude poderá ler as janelas, tirar capturas de tela e usar o mouse e o teclado. \
+                         Você pode retirar isso a qualquer momento sem encerrar a sessão.",
+                    ))
+                    .when(missing_permission, |d| {
+                        d.child(
+                            div()
+                                .text_size(px(12.))
+                                .line_height(px(17.))
+                                .text_color(color(theme::YELLOW))
+                                .child(
+                                    "Este computador ainda não deu ao app a permissão de Acessibilidade: o Claude \
+                             vai receber erros até ela ser ativada (veja o cartão na tela inicial).",
+                                ),
+                        )
+                    }),
+            )
+    }
+
     fn render_approval(&self, req: &ConnectionRequest, cx: &mut Context<Self>) -> impl IntoElement {
         let root = directories_home().display().to_string();
         div()
@@ -1367,6 +1463,7 @@ impl Workspace {
                          Tudo aparece no registro de atividade, e você pode encerrar a sessão a qualquer momento.",
                         req.client_name
                     )))
+                    .child(self.render_screen_option(cx))
                     .child(
                         div()
                             .flex()

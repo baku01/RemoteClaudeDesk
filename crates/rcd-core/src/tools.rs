@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use tokio::io::AsyncReadExt;
 
-use crate::protocol::Op;
+use crate::protocol::{Image, Op};
 
 const DEFAULT_READ_LIMIT: usize = 2000;
 const MAX_LINE_CHARS: usize = 2000;
@@ -24,24 +24,29 @@ const MAX_BASH_TIMEOUT: Duration = Duration::from_secs(600);
 pub struct Outcome {
     pub ok: bool,
     pub output: String,
+    /// Goes to Claude after `output` (screenshots).
+    pub image: Option<Image>,
 }
 
 impl Outcome {
-    fn ok(output: impl Into<String>) -> Self {
+    pub fn ok(output: impl Into<String>) -> Self {
         Self {
             ok: true,
             output: output.into(),
+            image: None,
         }
     }
-    fn err(output: impl Into<String>) -> Self {
+    pub fn err(output: impl Into<String>) -> Self {
         Self {
             ok: false,
             output: output.into(),
+            image: None,
         }
     }
 }
 
-/// Runs `op` with relative paths resolved against `root`.
+/// Runs `op` with relative paths resolved against `root`. Screen ops need the session's
+/// `screen::Screen` and are answered by `host` instead.
 pub async fn execute(op: Op, root: &Path) -> Outcome {
     match op {
         Op::Read { path, offset, limit } => read(&resolve(root, &path), offset, limit).await,
@@ -56,6 +61,9 @@ pub async fn execute(op: Op, root: &Path) -> Outcome {
         Op::List { path } => list(&resolve(root, &path)).await,
         Op::ReadRaw { path } => read_raw(&resolve(root, &path)).await,
         Op::ListEntries { path } => list_entries(&resolve(root, &path)).await,
+        Op::ScreenState { .. } | Op::Screenshot { .. } | Op::ScreenAct { .. } => {
+            Outcome::err("screen control is not available in this session")
+        }
     }
 }
 
@@ -312,6 +320,7 @@ pub async fn bash(command: &str, cwd: &Path, timeout_ms: Option<u64>) -> Outcome
             Outcome {
                 ok: code == Some(0),
                 output: truncate_middle(&text, MAX_OUTPUT_CHARS),
+                image: None,
             }
         }
     }

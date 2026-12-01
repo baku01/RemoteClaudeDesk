@@ -8,8 +8,9 @@ use anyhow::{bail, Context as _, Result};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-/// 2: QUIC with device keys instead of plain TCP.
-pub const PROTOCOL_VERSION: u32 = 2;
+/// 2: QUIC with device keys instead of plain TCP. 3: screen control (`Op::Screen*`, images in
+/// responses, `HostInfo::screen`).
+pub const PROTOCOL_VERSION: u32 = 3;
 /// UDP port for sessions (QUIC) and NAT traversal; any free port if it is taken.
 pub const DEFAULT_PORT: u16 = 47800;
 /// UDP port the host answers LAN discovery on ("who has ID X?").
@@ -60,6 +61,9 @@ pub enum Message {
         id: u64,
         ok: bool,
         output: String,
+        /// A screenshot, for the screen ops that return one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        image: Option<Image>,
     },
     PtyOutput {
         #[serde(with = "b64")]
@@ -83,6 +87,24 @@ pub struct HostInfo {
     pub os: String,
     pub root: String,
     pub shell: String,
+    /// The host's user allowed Claude to see the screen and use the mouse and keyboard.
+    #[serde(default)]
+    pub screen: bool,
+}
+
+/// An image in a tool result, as the Messages API takes it: base64 data and its media type.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct Image {
+    pub media_type: String,
+    pub data: String,
+}
+
+impl Image {
+    /// The encoded file (PNG), for showing it.
+    pub fn bytes(&self) -> Option<Vec<u8>> {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD.decode(&self.data).ok()
+    }
 }
 
 /// Remote operations. Their names and fields match the tools offered to Claude
@@ -125,10 +147,114 @@ pub enum Op {
     ListEntries {
         path: String,
     },
+    /// The open windows and the numbered elements of one of them, as text.
+    ScreenState {
+        /// Part of the title of the window to read; the focused window by default.
+        #[serde(default)]
+        window: Option<String>,
+        /// Only elements whose text or role contains this.
+        #[serde(default)]
+        query: Option<String>,
+    },
+    /// A downscaled picture of the screen, or `region` of the last one at full resolution.
+    Screenshot {
+        /// `[x1, y1, x2, y2]` in the last screenshot's coordinates.
+        #[serde(default)]
+        region: Option<[i32; 4]>,
+    },
+    /// Mouse and keyboard actions, in order; answers with what changed on screen.
+    ScreenAct {
+        actions: Vec<ScreenAction>,
+    },
+}
+
+/// One step of `Op::ScreenAct`. A target is an element number from `ScreenState` or a point
+/// `x`, `y` in the last screenshot.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum ScreenAction {
+    Click {
+        #[serde(default)]
+        element: Option<u32>,
+        #[serde(default)]
+        x: Option<i32>,
+        #[serde(default)]
+        y: Option<i32>,
+        #[serde(default)]
+        button: MouseButton,
+        /// 2 for a double click.
+        #[serde(default = "one")]
+        clicks: u32,
+    },
+    /// Types text; clicks `element` first when given.
+    Type {
+        text: String,
+        #[serde(default)]
+        element: Option<u32>,
+    },
+    /// A key or a combination such as `enter`, `ctrl+s`, `cmd+shift+t`.
+    Key {
+        keys: String,
+    },
+    Scroll {
+        direction: ScrollDirection,
+        #[serde(default = "three")]
+        amount: i32,
+        #[serde(default)]
+        element: Option<u32>,
+        #[serde(default)]
+        x: Option<i32>,
+        #[serde(default)]
+        y: Option<i32>,
+    },
+    Drag {
+        from: [i32; 2],
+        to: [i32; 2],
+    },
+    /// Brings the window whose title contains `window` to the front.
+    Focus {
+        window: String,
+    },
+    Wait {
+        ms: u64,
+    },
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MouseButton {
+    #[default]
+    Left,
+    Right,
+    Middle,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ScrollDirection {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+fn one() -> u32 {
+    1
+}
+
+fn three() -> i32 {
+    3
 }
 
 /// The ops Claude may call; the viewer-only ones are not tools.
-pub const TOOL_NAMES: [&str; 5] = ["read", "write", "edit", "bash", "list"];
+pub const TOOL_NAMES: [&str; 8] = ["read", "write", "edit", "bash", "list", "screen_state", "screenshot", "screen_act"];
+
+impl Op {
+    /// Sees or uses the host's screen: allowed only when its user said so.
+    pub fn is_screen(&self) -> bool {
+        matches!(self, Op::ScreenState { .. } | Op::Screenshot { .. } | Op::ScreenAct { .. })
+    }
+}
 
 fn dot() -> String {
     ".".into()
@@ -166,6 +292,56 @@ impl Op {
             Op::List { path } => format!("list {path}"),
             Op::ReadRaw { path } => format!("open {path}"),
             Op::ListEntries { path } => format!("browse {path}"),
+            Op::ScreenState { window, query } => match (window, query) {
+                (Some(w), _) => format!("tela: leu a janela \"{w}\""),
+                (None, Some(q)) => format!("tela: procurou \"{q}\""),
+                (None, None) => "tela: leu a janela em foco".into(),
+            },
+            Op::Screenshot { region: None } => "tela: captura".into(),
+            Op::Screenshot { region: Some(_) } => "tela: zoom numa região".into(),
+            Op::ScreenAct { actions } => {
+                let parts: Vec<String> = actions.iter().map(ScreenAction::summary).collect();
+                format!("tela: {}", parts.join(", "))
+            }
+        }
+    }
+}
+
+impl ScreenAction {
+    /// Short Portuguese description, for the host's activity log.
+    pub fn summary(&self) -> String {
+        let target = |element: &Option<u32>, x: &Option<i32>, y: &Option<i32>| match (element, x, y) {
+            (Some(e), _, _) => format!("[{e}]"),
+            (None, Some(x), Some(y)) => format!("({x}, {y})"),
+            _ => String::new(),
+        };
+        match self {
+            ScreenAction::Click {
+                element,
+                x,
+                y,
+                button,
+                clicks,
+            } => {
+                let verb = match (button, clicks) {
+                    (MouseButton::Right, _) => "clique direito",
+                    (_, 2) => "clique duplo",
+                    _ => "clique",
+                };
+                format!("{verb} {}", target(element, x, y))
+            }
+            ScreenAction::Type { text, .. } => {
+                let shown: String = text.chars().take(30).collect();
+                let more = if text.chars().count() > 30 { "…" } else { "" };
+                format!("digitou \"{shown}{more}\"")
+            }
+            ScreenAction::Key { keys } => format!("tecla {keys}"),
+            ScreenAction::Scroll {
+                direction, element, x, y, ..
+            } => format!("rolou {direction:?} {}", target(element, x, y)).to_lowercase(),
+            ScreenAction::Drag { from, to } => format!("arrastou ({}, {}) → ({}, {})", from[0], from[1], to[0], to[1]),
+            ScreenAction::Focus { window } => format!("trouxe \"{window}\" para a frente"),
+            ScreenAction::Wait { ms } => format!("esperou {ms} ms"),
         }
     }
 }

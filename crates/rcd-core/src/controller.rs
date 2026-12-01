@@ -94,9 +94,9 @@ pub async fn connect(
     tokio::spawn(async move {
         let reason = loop {
             match read_frame(&mut rd).await {
-                Ok(Some(Message::Response { id, ok, output })) => {
+                Ok(Some(Message::Response { id, ok, output, image })) => {
                     if let Some(tx) = reader_pending.lock().unwrap().as_mut().and_then(|p| p.remove(&id)) {
-                        let _ = tx.send(Outcome { ok, output });
+                        let _ = tx.send(Outcome { ok, output, image });
                     }
                 }
                 Ok(Some(Message::PtyOutput { data })) => {

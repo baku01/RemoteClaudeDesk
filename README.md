@@ -39,6 +39,32 @@ de resultados do proxy funcionam. Quando o proxy comprime um resultado, ele guar
 `~/.claude-code-proxy/originals/` **na sua máquina**, e um `read` nesse caminho é atendido
 localmente.
 
+### Controle da tela (opcional)
+
+No diálogo de aceite, o host pode marcar **"Também permitir controlar a tela"**. Só então o Claude
+recebe três ferramentas a mais, para programas sem linha de comando (instaladores, Office, ajustes):
+
+- `screen_state`: lista as janelas abertas e os elementos numerados da janela em foco (botões, campos,
+  caixas de seleção, menus, textos), lidos da árvore de acessibilidade (UI Automation no Windows,
+  AX no macOS). É texto, normalmente algumas centenas de tokens.
+- `screen_act`: várias ações numa chamada (clicar, digitar, teclas como `ctrl+s`, rolar, arrastar,
+  trazer janela para a frente, esperar). Um clique num **número de elemento** é feito pela própria
+  acessibilidade (Invoke/Toggle/Select no Windows, `AXPress` no macOS), sem mexer no ponteiro; o
+  mouse só entra quando o elemento não oferece essa ação ou quando o alvo é um ponto de uma captura.
+  A resposta traz só o que mudou na janela.
+- `screenshot`: captura reduzida para no máximo 1280×800 (cerca de 1.300 tokens), para o que a
+  árvore não mostra; com `region`, um zoom em resolução cheia num trecho da última captura.
+
+A janela do próprio RemoteClaudeDesk nunca é listada. Enquanto o controle vale, o host vê um aviso
+e o botão **"Retirar controle da tela"**, que desliga o recurso na hora (inclusive no meio de uma
+sequência de ações) sem encerrar a sessão. O pedido de administrador do Windows (UAC) e a tela
+bloqueada não podem ser controlados: quem está no host precisa clicar.
+
+A leitura das janelas segue o [Windows-MCP](https://github.com/CursorTouch/Windows-MCP) e o
+[MacosUseSDK](https://github.com/mediar-ai/MacosUseSDK); as ações por elemento e as respostas só
+com o que mudou seguem o [cua-driver](https://github.com/trycua/cua); a redução das capturas segue
+o computer-use-demo da Anthropic. Todos MIT; os trechos adaptados citam a origem no código.
+
 **Sem relay.** Os dados da sessão só andam diretamente entre os dois computadores, por QUIC (TLS 1.3
 com as chaves dos dois aparelhos). A DHT e os servidores STUN só veem uns poucos bytes de endereços.
 O custo disso: quando os **dois** lados estão atrás de NAT simétrico, ou numa rede que bloqueia UDP,
@@ -55,7 +81,9 @@ chave de cada host já acessado (`known_hosts.json`); uma chave diferente para o
 - Na máquina remota: só o RemoteClaudeDesk aberto.
 - **Permissões**, pedidas ao abrir o app (o que faltar aparece na tela inicial, com o botão que
   resolve): no macOS, Rede Local e as pastas Mesa, Documentos e Transferências; no Windows, a regra
-  de entrada no firewall (pede confirmação de administrador).
+  de entrada no firewall (pede confirmação de administrador). Para o controle da tela no macOS,
+  também Acessibilidade e Gravação de Tela (o botão "Permitir" do cartão abre os pedidos; reabra o
+  app depois de ativar). No Windows o controle da tela não pede permissão extra.
 
 ## Instalação
 

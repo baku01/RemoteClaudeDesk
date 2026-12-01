@@ -117,7 +117,7 @@ fn decide(
                     assert_eq!(req.client_name, identity::machine_name());
                     let _ = code_tx.send(req.code.clone());
                     if accept {
-                        req.accept()
+                        req.accept(false)
                     } else {
                         req.reject()
                     }
