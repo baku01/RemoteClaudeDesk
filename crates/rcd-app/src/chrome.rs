@@ -4,7 +4,7 @@ use gpui::{div, prelude::*, px, Context, FontWeight, MouseButton, SharedString, 
 
 use crate::icons::{icon, Icon};
 use crate::theme::{self, color};
-use crate::ui::{shortcut, spinner, status_item, tooltip};
+use crate::ui::{badge, pulse_dot, shortcut, spinner, status_item, tooltip};
 use crate::workspace::{header_button, ConnectState, UpdateState, Workspace};
 
 /// Room for the traffic lights, which macOS draws over the start of the bar.
@@ -12,7 +12,7 @@ const TRAFFIC_LIGHTS: f32 = 80.;
 
 impl Workspace {
     pub fn render_title_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (title, detail, dot): (SharedString, Option<String>, Option<u32>) = match &self.connect {
+        let (title, detail, dot, live, screen_active): (SharedString, Option<String>, Option<u32>, bool, bool) = match &self.connect {
             ConnectState::Connected(r) => (
                 r.info.name.clone().into(),
                 Some(format!(
@@ -21,9 +21,11 @@ impl Workspace {
                     r.session.path().label()
                 )),
                 Some(if r.closed.is_some() { theme::RED } else { theme::GREEN }),
+                r.closed.is_none(),
+                r.info.screen && r.closed.is_none(),
             ),
-            ConnectState::Connecting { .. } => ("Conectando…".into(), None, Some(theme::YELLOW)),
-            ConnectState::Idle { .. } => ("RemoteClaudeDesk".into(), None, None),
+            ConnectState::Connecting { .. } => ("Conectando…".into(), None, Some(theme::YELLOW), false, false),
+            ConnectState::Idle { .. } => ("RemoteClaudeDesk".into(), None, None, false, false),
         };
         let connected = self.remote().is_some();
 
@@ -62,7 +64,13 @@ impl Workspace {
                     .items_center()
                     .gap(px(8.))
                     .child(icon(Icon::Logo, color(theme::TEXT_BRIGHT)).size(px(15.)))
-                    .when_some(dot, |d, c| d.child(div().size(px(7.)).flex_none().rounded_full().bg(color(c))))
+                    .when_some(dot, |d, c| {
+                        if live {
+                            d.child(pulse_dot("conn-live", px(7.), c))
+                        } else {
+                            d.child(div().size(px(7.)).flex_none().rounded_full().bg(color(c)))
+                        }
+                    })
                     .child(
                         div()
                             .min_w_0()
@@ -78,6 +86,20 @@ impl Workspace {
                                 .text_size(theme::UI_SMALL)
                                 .text_color(color(theme::DIM))
                                 .child(text),
+                        )
+                    })
+                    .when(screen_active, |d| {
+                        d.child(
+                            badge(
+                                Some(Icon::Monitor),
+                                "Tela ativa",
+                                theme::YELLOW,
+                                theme::WARNING_BG,
+                                Some(theme::YELLOW),
+                            )
+                            .id("title-screen-badge")
+                            .occlude()
+                            .tooltip(tooltip("O computador remoto liberou controle da tela nesta sessão")),
                         )
                     }),
             )
@@ -160,15 +182,45 @@ impl Workspace {
             .child(div().text_color(color(theme::TEXT)).child(machine))
             .child(div().text_color(color(theme::DIM)).child(state))
             .when_some(self.hosting.as_ref(), |d, who| {
+                let screen = self.hosting_screen;
                 d.child(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(4.))
+                        .gap(px(5.))
                         .ml(px(6.))
+                        .pl(px(7.))
+                        .pr(px(3.))
+                        .h(px(22.))
+                        .rounded(px(5.))
+                        .bg(color(theme::WARNING_BG))
+                        .border_1()
+                        .border_color(color(theme::YELLOW))
                         .text_color(color(theme::YELLOW))
-                        .child(icon(Icon::Shield, color(theme::YELLOW)).size(px(13.)))
-                        .child(format!("{who} está acessando este computador")),
+                        .child(icon(Icon::Shield, color(theme::YELLOW)).size(px(12.)))
+                        .child(format!("{who} acessando"))
+                        .when(screen, |d| {
+                            d.child(pulse_dot("status-screen-pulse", px(6.), theme::YELLOW)).child(
+                                status_item("status-stop-screen", false)
+                                    .h(px(18.))
+                                    .px(px(5.))
+                                    .text_color(color(theme::TEXT_BRIGHT))
+                                    .tooltip(tooltip("Retirar controle da tela mantendo a sessão ativa"))
+                                    .child(icon(Icon::Stop, color(theme::YELLOW)).size(px(10.)))
+                                    .child("Retirar tela")
+                                    .on_click(cx.listener(|this, _, _, cx| this.stop_screen_control(cx))),
+                            )
+                        })
+                        .child(
+                            status_item("status-end-hosting", false)
+                                .h(px(18.))
+                                .px(px(5.))
+                                .text_color(color(theme::RED))
+                                .tooltip(tooltip("Encerrar o acesso remoto neste computador"))
+                                .child(icon(Icon::Unplug, color(theme::RED)).size(px(11.)))
+                                .child("Encerrar")
+                                .on_click(cx.listener(|this, _, _, cx| this.end_hosting(cx))),
+                        ),
                 )
             })
             .child(div().flex_1())

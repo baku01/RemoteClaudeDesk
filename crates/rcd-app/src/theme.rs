@@ -51,6 +51,7 @@ pub const FOCUS_BORDER: u32 = 0x4d6f94; // the input that has the keyboard
 pub const ADDED_BG: u32 = 0x232e2a; // added lines in diffs
 pub const REMOVED_BG: u32 = 0x33272b;
 pub const WARNING_BG: u32 = 0x322d22;
+pub const ACCENT_BG: u32 = 0x243040; // subtle accent pill/card surface
 pub const SELECTION_BG: u32 = 0x3a5273; // text selection highlight
 pub const MATCH_BG: u32 = 0x4b4228; // find-in-file match
 pub const MATCH_ACTIVE_BG: u32 = 0x6f5b28; // current find-in-file match

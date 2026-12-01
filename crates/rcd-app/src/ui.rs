@@ -5,8 +5,8 @@
 use std::time::Duration;
 
 use gpui::{
-    anchored, deferred, div, ease_out_quint, percentage, prelude::*, px, Animation, AnimationElement, AnimationExt as _, AnyView, App,
-    Context, Corner, Div, ElementId, Pixels, SharedString, Stateful, Transformation, Window,
+    anchored, bounce, deferred, div, ease_in_out, ease_out_quint, percentage, prelude::*, px, Animation, AnimationElement,
+    AnimationExt as _, AnyView, App, Context, Corner, Div, ElementId, FontWeight, Pixels, SharedString, Stateful, Transformation, Window,
 };
 
 use crate::icons::{icon, Icon};
@@ -101,6 +101,123 @@ pub fn spinner(id: impl Into<ElementId>, size: Pixels, c: u32) -> impl IntoEleme
         .with_animation(id, Animation::new(Duration::from_millis(850)).repeat(), |svg, t| {
             svg.with_transformation(Transformation::rotate(percentage(t)))
         })
+}
+
+/// A gently breathing status dot for live sessions and active screen control.
+pub fn pulse_dot(id: impl Into<ElementId>, size: Pixels, c: u32) -> impl IntoElement {
+    div().size(size).flex_none().rounded_full().bg(color(c)).with_animation(
+        id,
+        Animation::new(Duration::from_millis(1800))
+            .repeat()
+            .with_easing(bounce(ease_in_out)),
+        |el, t| el.opacity(0.45 + 0.55 * t),
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ButtonVariant {
+    Primary,
+    Secondary,
+    Warning,
+    Danger,
+}
+
+/// A standardized button with an optional leading icon and consistent hover/active states.
+pub fn action_button(
+    id: impl Into<ElementId>,
+    glyph: Option<Icon>,
+    label: impl Into<SharedString>,
+    variant: ButtonVariant,
+) -> Stateful<Div> {
+    let icon_color = match variant {
+        ButtonVariant::Primary | ButtonVariant::Danger => 0x1b1d22,
+        ButtonVariant::Warning => theme::YELLOW,
+        ButtonVariant::Secondary => theme::MUTED,
+    };
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .gap(px(6.))
+        .px(px(12.))
+        .h(px(30.))
+        .rounded(px(6.))
+        .text_size(theme::UI_TEXT)
+        .font_weight(FontWeight::MEDIUM)
+        .cursor_pointer()
+        .map(|d| match variant {
+            ButtonVariant::Primary => d
+                .bg(color(theme::ACCENT))
+                .text_color(color(0x1b1d22))
+                .hover(|s| s.opacity(0.9))
+                .active(|s| s.opacity(0.75)),
+            ButtonVariant::Secondary => d
+                .bg(color(theme::ELEVATED))
+                .border_1()
+                .border_color(color(theme::BORDER_STRONG))
+                .text_color(color(theme::TEXT))
+                .hover(|s| s.bg(color(theme::HOVER_STRONG)).text_color(color(theme::TEXT_BRIGHT)))
+                .active(|s| s.bg(color(theme::SELECTED))),
+            ButtonVariant::Warning => d
+                .bg(color(theme::BG))
+                .border_1()
+                .border_color(color(theme::YELLOW))
+                .text_color(color(theme::TEXT_BRIGHT))
+                .hover(|s| s.bg(color(theme::HOVER)))
+                .active(|s| s.bg(color(theme::SELECTED))),
+            ButtonVariant::Danger => d
+                .bg(color(theme::RED))
+                .text_color(color(0x1b1d22))
+                .font_weight(FontWeight::SEMIBOLD)
+                .hover(|s| s.opacity(0.9))
+                .active(|s| s.opacity(0.75)),
+        })
+        .when_some(glyph, |d, g| d.child(icon(g, color(icon_color)).size(px(13.))))
+        .child(label.into())
+}
+
+/// A compact pill badge with optional leading icon, standardized across chrome, cards, and tools.
+pub fn badge(glyph: Option<Icon>, label: impl Into<SharedString>, fg: u32, bg: u32, border: Option<u32>) -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(4.))
+        .px(px(6.))
+        .h(px(20.))
+        .rounded(px(5.))
+        .bg(color(bg))
+        .when_some(border, |d, b| d.border_1().border_color(color(b)))
+        .text_size(px(11.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(color(fg))
+        .when_some(glyph, |d, g| d.child(icon(g, color(fg)).size(px(11.))))
+        .child(label.into())
+}
+
+/// A subtle, auto-dismissing micro-feedback toast anchored at bottom-right.
+pub fn toast(id: usize, message: SharedString, accent: u32) -> impl IntoElement {
+    enter(
+        div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .px(px(12.))
+            .py(px(8.))
+            .rounded(px(8.))
+            .bg(color(theme::ELEVATED))
+            .border_1()
+            .border_color(color(theme::BORDER_STRONG))
+            .shadow_lg()
+            .text_size(theme::UI_SMALL)
+            .text_color(color(theme::TEXT_BRIGHT))
+            .child(icon(Icon::Check, color(accent)).size(px(13.)))
+            .child(message),
+        ("toast", id),
+        8.,
+    )
 }
 
 // -------------------------------------------------------------------------------------------

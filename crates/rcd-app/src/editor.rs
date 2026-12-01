@@ -6,10 +6,10 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use gpui::{
-    actions, div, fill, point, prelude::*, px, size, uniform_list, App, Bounds, ClipboardItem, Context, CursorStyle, DispatchPhase,
-    Element, ElementId, Entity, Focusable, FontWeight, GlobalElementId, HighlightStyle, Hitbox, HitboxBehavior, KeyBinding, LayoutId,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, ScrollStrategy, SharedString, Style, TextRun,
-    UniformListScrollHandle, WeakEntity, Window,
+    actions, div, fill, point, prelude::*, px, size, uniform_list, App, Bounds, Context, CursorStyle, DispatchPhase, Element, ElementId,
+    Entity, Focusable, FontWeight, GlobalElementId, HighlightStyle, Hitbox, HitboxBehavior, KeyBinding, LayoutId, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, ScrollStrategy, SharedString, Style, TextRun, UniformListScrollHandle,
+    WeakEntity, Window,
 };
 use rcd_core::protocol::Op;
 
@@ -430,7 +430,7 @@ impl Workspace {
 
     pub fn editor_copy(&mut self, cx: &mut Context<Self>) {
         if let Some(text) = self.active_file().and_then(|f| f.selected_text()) {
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            self.copy_with_toast(text, "Seleção copiada", cx);
         }
     }
 
@@ -682,9 +682,9 @@ impl Workspace {
                                     .hover(|s| s.text_color(color(theme::TEXT_BRIGHT)))
                                     .tooltip(tooltip(format!("Copiar caminho: {full_path}")))
                                     .child(relative)
-                                    .on_click(move |_, _, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(full_path.clone()));
-                                    }),
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.copy_with_toast(full_path.clone(), "Caminho copiado", cx);
+                                    })),
                             )
                             .when(loading, |d| {
                                 d.child(spinner("file-loading", px(12.), theme::ACCENT))
@@ -701,9 +701,9 @@ impl Workspace {
                             .child(
                                 icon_button("editor-copy-all", Icon::Copy, false)
                                     .tooltip(tooltip("Copiar arquivo inteiro"))
-                                    .on_click(move |_, _, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string((*copy_content).clone()));
-                                    }),
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.copy_with_toast((*copy_content).clone(), "Arquivo copiado", cx);
+                                    })),
                             )
                             .child(
                                 icon_button("editor-find", Icon::Search, find_open)

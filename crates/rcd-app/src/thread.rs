@@ -18,7 +18,7 @@ use crate::markdown::{highlighted_multiline, render_markdown};
 use crate::menus::Menu;
 use crate::selectable_text::{selection_key, SelectableText, TextSelection};
 use crate::theme::{self, color};
-use crate::ui::{icon_button, popover_above, spinner, tooltip};
+use crate::ui::{badge, icon_button, popover_above, spinner, tooltip};
 use crate::workspace::{bar, header_button, Workspace, EFFORTS, MODELS};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -260,13 +260,17 @@ impl Workspace {
         let root = remote.info.root.clone();
         let path_label = remote.session.path().label().to_string();
         let code = remote.session.code().to_string();
+        let screen = remote.info.screen;
         let closed = remote.closed.clone();
 
-        let suggestions = [
+        let mut suggestions = vec![
             "Explorar a estrutura deste diretório e resumir o projeto",
             "Verificar o git status e as alterações recentes",
             "Listar os principais arquivos de configuração",
         ];
+        if screen {
+            suggestions.push("Ver quais janelas estão abertas na tela remota");
+        }
 
         div().id("thread-welcome").flex_1().min_h_0().overflow_y_scroll().child(
             div()
@@ -288,6 +292,7 @@ impl Workspace {
                         .child(
                             div()
                                 .flex()
+                                .flex_wrap()
                                 .items_center()
                                 .gap(px(8.))
                                 .child(div().size(px(8.)).rounded_full().bg(color(if closed.is_some() {
@@ -302,16 +307,16 @@ impl Workspace {
                                         .text_color(color(theme::TEXT_BRIGHT))
                                         .child(format!("Conectado a {name}")),
                                 )
-                                .child(
-                                    div()
-                                        .px(px(6.))
-                                        .py(px(2.))
-                                        .rounded(px(4.))
-                                        .bg(color(theme::HOVER))
-                                        .text_size(px(11.))
-                                        .text_color(color(theme::MUTED))
-                                        .child(format!("{os} · {path_label}")),
-                                ),
+                                .child(badge(None, format!("{os} · {path_label}"), theme::MUTED, theme::HOVER, None))
+                                .when(screen, |d| {
+                                    d.child(badge(
+                                        Some(Icon::Monitor),
+                                        "Controle de tela",
+                                        theme::YELLOW,
+                                        theme::WARNING_BG,
+                                        Some(theme::YELLOW),
+                                    ))
+                                }),
                         )
                         .child(
                             div()
@@ -521,7 +526,7 @@ impl Workspace {
 
 fn render_item(ix: usize, item: &ThreadItem, ws: &WeakEntity<Workspace>, selection: &Entity<TextSelection>) -> AnyElement {
     match item {
-        ThreadItem::User(text) => render_user_message(ix, text, selection),
+        ThreadItem::User(text) => render_user_message(ix, text, ws, selection),
         ThreadItem::Thinking {
             text,
             finished,
@@ -529,7 +534,7 @@ fn render_item(ix: usize, item: &ThreadItem, ws: &WeakEntity<Workspace>, selecti
             started_at,
             duration,
         } => render_thinking_block(ix, text, *finished, *collapsed, *started_at, *duration, ws, selection),
-        ThreadItem::Assistant(text) => render_assistant_message(ix, text, selection),
+        ThreadItem::Assistant(text) => render_assistant_message(ix, text, ws, selection),
         ThreadItem::Notice { text, error } => render_notice(ix, text, *error, selection),
         ThreadItem::Tool {
             name,
@@ -543,7 +548,7 @@ fn render_item(ix: usize, item: &ThreadItem, ws: &WeakEntity<Workspace>, selecti
     }
 }
 
-fn render_user_message(ix: usize, text: &str, selection: &Entity<TextSelection>) -> AnyElement {
+fn render_user_message(ix: usize, text: &str, ws: &WeakEntity<Workspace>, selection: &Entity<TextSelection>) -> AnyElement {
     let copy_text = text.to_string();
     let sel_id = selection_key(("user", ix));
     div()
@@ -568,11 +573,11 @@ fn render_user_message(ix: usize, text: &str, selection: &Entity<TextSelection>)
                 .text_color(color(theme::TEXT_BRIGHT))
                 .child(SelectableText::new(sel_id, text.to_string(), selection.clone())),
         )
-        .child(copy_pill(("copy-user", ix), copy_text))
+        .child(copy_pill(("copy-user", ix), copy_text, "Mensagem copiada", ws))
         .into_any_element()
 }
 
-fn render_assistant_message(ix: usize, text: &str, selection: &Entity<TextSelection>) -> AnyElement {
+fn render_assistant_message(ix: usize, text: &str, ws: &WeakEntity<Workspace>, selection: &Entity<TextSelection>) -> AnyElement {
     let copy_text = text.to_string();
     div()
         .id(("assistant-msg", ix))
@@ -596,9 +601,9 @@ fn render_assistant_message(ix: usize, text: &str, selection: &Entity<TextSelect
                         .child(icon(Icon::Sparkle, color(theme::ACCENT)).size(px(12.)))
                         .child("Claude"),
                 )
-                .child(copy_pill(("copy-assistant", ix), copy_text)),
+                .child(copy_pill(("copy-assistant", ix), copy_text, "Resposta copiada", ws)),
         )
-        .child(render_markdown(ix, text, selection))
+        .child(render_markdown(ix, text, ws, selection))
         .into_any_element()
 }
 
@@ -680,7 +685,9 @@ fn render_thinking_block(
                     )
                 })
                 .when(!collapsed || preview_line.is_empty(), |d| d.child(div().flex_1()))
-                .when(!trimmed.is_empty(), |d| d.child(copy_pill(("copy-thinking", ix), copy_text)))
+                .when(!trimmed.is_empty(), |d| {
+                    d.child(copy_pill(("copy-thinking", ix), copy_text, "Pensamento copiado", ws))
+                })
                 .on_click(move |_, _, cx| {
                     let _ = ws_toggle.update(cx, |w, cx| w.toggle_thinking_collapsed(ix, cx));
                 }),
@@ -739,7 +746,8 @@ fn render_notice(ix: usize, text: &str, error: bool, selection: &Entity<TextSele
         .into_any_element()
 }
 
-fn copy_pill(id: impl Into<gpui::ElementId>, text: String) -> impl IntoElement {
+fn copy_pill(id: impl Into<gpui::ElementId>, text: String, toast_msg: &'static str, ws: &WeakEntity<Workspace>) -> impl IntoElement {
+    let ws = ws.clone();
     div()
         .id(id)
         .flex()
@@ -761,7 +769,9 @@ fn copy_pill(id: impl Into<gpui::ElementId>, text: String) -> impl IntoElement {
         .child("Copiar")
         .on_click(move |_, _, cx| {
             cx.stop_propagation();
-            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+            if ws.update(cx, |w, cx| w.copy_with_toast(text.clone(), toast_msg, cx)).is_err() {
+                cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+            }
         })
 }
 
@@ -799,7 +809,7 @@ fn render_tool(
     let path = s("path");
     let lang = Lang::from_path(&path);
 
-    let (badge, target, openable_path) = match name {
+    let (badge_label, badge_icon, target, openable_path) = match name {
         "read" => {
             let range = match (input["offset"].as_u64(), input["limit"].as_u64()) {
                 (Some(o), Some(l)) => format!("{path}:{o}-{}", o + l.saturating_sub(1)),
@@ -807,45 +817,54 @@ fn render_tool(
                 _ => path.clone(),
             };
             let openable = (!path.is_empty() && !path.contains(".claude-code-proxy")).then(|| path.clone());
-            ("Ler", range, openable)
+            ("Ler", Some(Icon::File), range, openable)
         }
-        "list" => ("Listar", if path.is_empty() { ".".into() } else { path.clone() }, None),
-        "edit" => ("Editar", path.clone(), (!path.is_empty()).then(|| path.clone())),
-        "write" => ("Escrever", path.clone(), (!path.is_empty()).then(|| path.clone())),
+        "list" => (
+            "Listar",
+            Some(Icon::Folder),
+            if path.is_empty() { ".".into() } else { path.clone() },
+            None,
+        ),
+        "edit" => ("Editar", Some(Icon::File), path.clone(), (!path.is_empty()).then(|| path.clone())),
+        "write" => ("Escrever", Some(Icon::File), path.clone(), (!path.is_empty()).then(|| path.clone())),
         "bash" => {
             let cmd = s("command");
             let first = cmd.lines().next().unwrap_or("").to_string();
-            ("Comando", first, None)
+            ("Comando", Some(Icon::Terminal), first, None)
         }
         "screen_state" | "screenshot" | "screen_act" => {
-            let badge = match name {
-                "screen_state" => "Tela",
-                "screenshot" => "Captura",
-                _ => "Ação na tela",
+            let (label, glyph) = match name {
+                "screen_state" => ("Tela", Icon::Monitor),
+                "screenshot" => ("Captura", Icon::Camera),
+                _ => ("Ação na tela", Icon::Cursor),
             };
             // The host's activity log line, without its "tela: " prefix.
             let what = rcd_core::protocol::Op::from_tool_call(name, input)
                 .map(|op| op.summary().trim_start_matches("tela: ").to_string())
                 .unwrap_or_else(|_| input.to_string());
-            (badge, what, None)
+            (label, Some(glyph), what, None)
         }
-        other => (other, input.to_string(), None),
+        other => (other, None, input.to_string(), None),
     };
+
+    let is_screen = matches!(name, "screen_state" | "screenshot" | "screen_act");
+    let shot_caption = format!("{badge_label} · {target}");
 
     let status_icon: AnyElement = match state {
         ToolState::Running => spinner(("tool-spin", ix), px(12.), theme::ACCENT).into_any_element(),
         ToolState::Done => icon(Icon::Check, color(theme::GREEN)).size(px(12.)).into_any_element(),
         ToolState::Failed => icon(Icon::Close, color(theme::RED)).size(px(12.)).into_any_element(),
     };
-    let badge_color = match state {
-        ToolState::Failed => theme::RED,
-        ToolState::Running => theme::ACCENT,
-        ToolState::Done => theme::TEXT,
+    let (badge_fg, badge_bg) = match state {
+        ToolState::Failed => (theme::RED, theme::REMOVED_BG),
+        ToolState::Running => (theme::ACCENT, theme::ACCENT_BG),
+        ToolState::Done if is_screen => (theme::YELLOW, theme::WARNING_BG),
+        ToolState::Done => (theme::TEXT, theme::HOVER),
     };
 
     let has_details = match name {
         "edit" | "write" | "bash" => true,
-        _ => !output.is_empty(),
+        _ => !output.is_empty() || image.is_some(),
     };
 
     let ws_expand = ws.clone();
@@ -865,18 +884,7 @@ fn render_tool(
             d.child(icon(if expanded { Icon::ChevronDown } else { Icon::ChevronRight }, color(theme::DIM)).size(px(11.)))
         })
         .child(status_icon)
-        .child(
-            div()
-                .flex_none()
-                .px(px(5.))
-                .py(px(1.))
-                .rounded(px(4.))
-                .bg(color(theme::HOVER))
-                .text_size(px(11.))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(color(badge_color))
-                .child(badge.to_string()),
-        )
+        .child(badge(badge_icon, badge_label.to_string(), badge_fg, badge_bg, None))
         .child(match openable_path {
             Some(p) => {
                 let ws_open = ws.clone();
@@ -927,12 +935,54 @@ fn render_tool(
     };
 
     if let Some(picture) = image {
+        let ws_shot = ws.clone();
+        let pic = picture.clone();
         card = card.child(
             div().p(px(8.)).border_t_1().border_color(color(theme::BORDER)).child(
-                gpui::img(picture.clone())
-                    .w_full()
-                    .h(px(if expanded { 520. } else { 260. }))
-                    .object_fit(gpui::ObjectFit::Contain),
+                div()
+                    .id(("tool-shot", ix))
+                    .group("shot")
+                    .relative()
+                    .rounded(px(6.))
+                    .bg(color(0x16181d))
+                    .border_1()
+                    .border_color(color(theme::BORDER))
+                    .overflow_hidden()
+                    .cursor_pointer()
+                    .hover(|s| s.border_color(color(theme::ACCENT)))
+                    .tooltip(tooltip("Clique para ampliar a captura em tela cheia"))
+                    .on_click(move |_, _, cx| {
+                        let _ = ws_shot.update(cx, |w, cx| w.open_lightbox(pic.clone(), shot_caption.clone(), cx));
+                    })
+                    .child(
+                        gpui::img(picture.clone())
+                            .w_full()
+                            .h(px(if expanded { 460. } else { 240. }))
+                            .object_fit(gpui::ObjectFit::Contain),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .bottom(px(8.))
+                            .right(px(8.))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .px(px(8.))
+                            .h(px(24.))
+                            .rounded(px(5.))
+                            .bg(color(theme::ELEVATED))
+                            .border_1()
+                            .border_color(color(theme::BORDER_STRONG))
+                            .shadow_md()
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(color(theme::TEXT_BRIGHT))
+                            .invisible()
+                            .group_hover("shot", |s| s.visible())
+                            .child(icon(Icon::Maximize, color(theme::ACCENT)).size(px(11.)))
+                            .child("Ampliar"),
+                    ),
             ),
         );
     }
@@ -1073,6 +1123,7 @@ fn code_snippet(
     let (joined, hl) = highlighted_multiline(lang, shown);
     let sel_id = selection_key(("tool-code", ix, sub));
     let copy_text = text.to_string();
+    let ws_copy = ws.clone();
     let mut frame = code_frame(color(bg.unwrap_or(theme::BG)))
         .relative()
         .child(
@@ -1101,10 +1152,16 @@ fn code_snippet(
                 .text_size(px(11.))
                 .text_color(color(theme::MUTED))
                 .hover(|s| s.bg(color(theme::HOVER)).text_color(color(theme::TEXT_BRIGHT)))
+                .active(|s| s.bg(color(theme::SELECTED)))
                 .child("Copiar")
                 .on_click(move |_, _, cx| {
                     cx.stop_propagation();
-                    cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
+                    if ws_copy
+                        .update(cx, |w, cx| w.copy_with_toast(copy_text.clone(), "Conteúdo copiado", cx))
+                        .is_err()
+                    {
+                        cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
+                    }
                 }),
         );
     if hidden > 0 || (expanded && text.lines().count() > PREVIEW_LINES) {

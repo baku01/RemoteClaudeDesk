@@ -3,11 +3,11 @@
 //! and the bridge between the Tokio side (host, session, agent) and GPUI.
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui::{
-    actions, div, prelude::*, px, Animation, AnimationExt as _, AsyncWindowContext, Context, CursorStyle, Entity, FocusHandle, Focusable,
-    FontWeight, MouseButton, MouseMoveEvent, Pixels, SharedString, Subscription, Task, WeakEntity, Window,
+    actions, div, prelude::*, px, Animation, AnimationExt as _, AsyncWindowContext, ClipboardItem, Context, CursorStyle, Entity,
+    FocusHandle, Focusable, FontWeight, MouseButton, MouseMoveEvent, Pixels, SharedString, Subscription, Task, WeakEntity, Window,
 };
 use rcd_core::agent::{self, Agent, AgentConfig, AgentEvent};
 use rcd_core::controller::{self, ConnectStatus, RemoteSession, SessionEvent};
@@ -27,7 +27,7 @@ use crate::text_field::{TextField, TextFieldEvent};
 use crate::theme::{self, color};
 use crate::thread::{Thread, ThreadItem, ToolState};
 use crate::tree::Tree;
-use crate::ui::{enter, ENTER};
+use crate::ui::{action_button, enter, icon_button, toast, tooltip, ButtonVariant, ENTER};
 
 actions!(workspace, [OpenTerminal]);
 
@@ -156,6 +156,12 @@ pub struct Workspace {
     prompt_history_ix: Option<usize>,
     prompt_draft: String,
 
+    // Micro-feedback toast & screenshot zoom lightbox
+    pub toast: Option<(usize, SharedString, u32)>,
+    toast_seq: usize,
+    _toast_reset: Option<Task<()>>,
+    pub lightbox: Option<(Arc<gpui::Image>, SharedString)>,
+
     _update_checks: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -243,6 +249,10 @@ impl Workspace {
             prompt_history: Vec::new(),
             prompt_history_ix: None,
             prompt_draft: String::new(),
+            toast: None,
+            toast_seq: 0,
+            _toast_reset: None,
+            lightbox: None,
             _update_checks: None,
             _subscriptions: subscriptions,
         };
@@ -506,7 +516,39 @@ impl Workspace {
 
     pub fn clear_host_log(&mut self, cx: &mut Context<Self>) {
         self.host_log.clear();
+        self.show_toast("Registro de atividade limpo", theme::ACCENT, cx);
+    }
+
+    pub fn show_toast(&mut self, message: impl Into<SharedString>, accent: u32, cx: &mut Context<Self>) {
+        self.toast_seq += 1;
+        let seq = self.toast_seq;
+        self.toast = Some((seq, message.into(), accent));
+        self._toast_reset = Some(cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            cx.background_executor().timer(Duration::from_millis(2100)).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.toast.as_ref().is_some_and(|(id, _, _)| *id == seq) {
+                    this.toast = None;
+                    cx.notify();
+                }
+            });
+        }));
         cx.notify();
+    }
+
+    pub fn copy_with_toast(&mut self, text: String, label: impl Into<SharedString>, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.show_toast(label, theme::GREEN, cx);
+    }
+
+    pub fn open_lightbox(&mut self, image: Arc<gpui::Image>, caption: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.lightbox = Some((image, caption.into()));
+        cx.notify();
+    }
+
+    pub fn close_lightbox(&mut self, cx: &mut Context<Self>) {
+        if self.lightbox.take().is_some() {
+            cx.notify();
+        }
     }
 
     pub fn decide_incoming(&mut self, accept: bool, cx: &mut Context<Self>) {
@@ -526,7 +568,7 @@ impl Workspace {
         if let Some(host) = &self.host {
             host.stop_screen();
         }
-        cx.notify();
+        self.show_toast("Controle da tela retirado", theme::YELLOW, cx);
     }
 
     pub fn end_hosting(&mut self, cx: &mut Context<Self>) {
@@ -725,7 +767,7 @@ impl Workspace {
         remote.thread.clear();
         self.selection.update(cx, |s, cx| s.clear(cx));
         self.composer.update(cx, |f, _| f.focus(window));
-        cx.notify();
+        self.show_toast("Nova conversa iniciada", theme::ACCENT, cx);
     }
 
     pub fn remote(&self) -> Option<&Remote> {
@@ -1140,32 +1182,17 @@ pub fn header_button(id: &'static str, glyph: Icon, label: impl Into<SharedStrin
 }
 
 pub fn button(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>, primary: bool) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .flex()
-        .items_center()
-        .justify_center()
-        .px(px(14.))
-        .h(px(30.))
-        .rounded(px(6.))
-        .text_size(theme::UI_TEXT)
-        .font_weight(FontWeight::MEDIUM)
-        .cursor_pointer()
-        .when(primary, |d| {
-            d.bg(color(theme::ACCENT))
-                .text_color(color(0x1b1d22))
-                .hover(|s| s.opacity(0.9))
-                .active(|s| s.opacity(0.75))
-        })
-        .when(!primary, |d| {
-            d.bg(color(theme::ELEVATED))
-                .border_1()
-                .border_color(color(theme::BORDER_STRONG))
-                .text_color(color(theme::TEXT))
-                .hover(|s| s.bg(color(theme::HOVER_STRONG)).text_color(color(theme::TEXT_BRIGHT)))
-                .active(|s| s.bg(color(theme::SELECTED)))
-        })
-        .child(label.into())
+    action_button(
+        id,
+        None,
+        label,
+        if primary {
+            ButtonVariant::Primary
+        } else {
+            ButtonVariant::Secondary
+        },
+    )
+    .px(px(14.))
 }
 
 impl Render for Workspace {
@@ -1190,7 +1217,9 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &OpenTerminal, window, cx| this.open_terminal(window, cx)))
             .on_action(cx.listener(|this, _: &EditorFind, window, cx| this.open_find(window, cx)))
             .on_action(cx.listener(|this, _: &EditorCloseFind, window, cx| {
-                if this.incoming.is_some() {
+                if this.lightbox.is_some() {
+                    this.close_lightbox(cx);
+                } else if this.incoming.is_some() {
                     this.decide_incoming(false, cx);
                 } else if this.find.open {
                     this.close_find(window, cx);
@@ -1225,7 +1254,19 @@ impl Render for Workspace {
             .child(title_bar)
             .child(body)
             .child(status_bar)
+            .when_some(self.lightbox.as_ref(), |d, (img, cap)| {
+                d.child(self.render_lightbox(img.clone(), cap.clone(), cx))
+            })
             .when_some(self.incoming.as_ref(), |d, req| d.child(self.render_approval(req, cx)))
+            .when_some(self.toast.as_ref(), |d, (id, msg, accent)| {
+                d.child(
+                    div()
+                        .absolute()
+                        .bottom(px(40.))
+                        .right(px(16.))
+                        .child(toast(*id, msg.clone(), *accent)),
+                )
+            })
     }
 }
 
@@ -1316,6 +1357,78 @@ impl Workspace {
             })
     }
 
+    fn render_lightbox(&self, image: Arc<gpui::Image>, caption: SharedString, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("screenshot-lightbox")
+            .absolute()
+            .inset_0()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .p(px(28.))
+            .bg(gpui::hsla(0., 0., 0., 0.78))
+            .occlude()
+            .on_click(cx.listener(|this, _, _, cx| this.close_lightbox(cx)))
+            .child(enter(
+                div()
+                    .id("lightbox-card")
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .max_w(px(1200.))
+                    .max_h_full()
+                    .rounded(px(10.))
+                    .bg(color(theme::ELEVATED))
+                    .border_1()
+                    .border_color(color(theme::BORDER_STRONG))
+                    .shadow_lg()
+                    .overflow_hidden()
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .h(px(38.))
+                            .px(px(14.))
+                            .bg(color(theme::BAR))
+                            .border_b_1()
+                            .border_color(color(theme::BORDER))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .min_w_0()
+                                    .child(icon(Icon::Camera, color(theme::ACCENT)).size(px(14.)))
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(color(theme::TEXT_BRIGHT))
+                                            .child(caption),
+                                    ),
+                            )
+                            .child(
+                                icon_button("close-lightbox", Icon::Close, false)
+                                    .tooltip(tooltip("Fechar visualização (Esc)"))
+                                    .on_click(cx.listener(|this, _, _, cx| this.close_lightbox(cx))),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .p(px(12.))
+                            .bg(color(0x16181d))
+                            .child(gpui::img(image).w_full().h(px(640.)).object_fit(gpui::ObjectFit::Contain)),
+                    ),
+                "lightbox-enter",
+                8.,
+            ))
+    }
+
     /// The approval dialog's opt-in for screen control, with what it allows.
     fn render_screen_option(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let on = self.approve_screen;
@@ -1326,12 +1439,17 @@ impl Workspace {
             .items_start()
             .gap(px(10.))
             .px(px(12.))
-            .py(px(10.))
+            .py(px(11.))
             .rounded(px(8.))
+            .bg(color(if on { theme::WARNING_BG } else { theme::BG }))
             .border_1()
             .border_color(color(if on { theme::YELLOW } else { theme::BORDER }))
             .cursor_pointer()
-            .hover(|s| s.bg(color(theme::BG)))
+            .hover(|s| {
+                s.border_color(color(if on { theme::YELLOW } else { theme::BORDER_STRONG }))
+                    .bg(color(if on { theme::WARNING_BG } else { theme::HOVER }))
+            })
+            .active(|s| s.opacity(0.92))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.approve_screen = !this.approve_screen;
                 cx.notify();
@@ -1339,7 +1457,7 @@ impl Workspace {
             .child(
                 div()
                     .flex_none()
-                    .mt(px(1.))
+                    .mt(px(2.))
                     .size(px(16.))
                     .flex()
                     .items_center()
@@ -1348,7 +1466,7 @@ impl Workspace {
                     .border_1()
                     .border_color(color(if on { theme::YELLOW } else { theme::BORDER_STRONG }))
                     .when(on, |d| {
-                        d.bg(color(theme::YELLOW)).child(icon(Icon::Check, color(0x1b1d22)).size(px(12.)))
+                        d.bg(color(theme::YELLOW)).child(icon(Icon::Check, color(0x1b1d22)).size(px(11.)))
                     }),
             )
             .child(
@@ -1357,13 +1475,20 @@ impl Workspace {
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .gap(px(2.))
+                    .gap(px(4.))
                     .child(
                         div()
-                            .text_size(px(13.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(color(theme::TEXT_BRIGHT))
-                            .child("Também permitir controlar a tela"),
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(icon(Icon::Monitor, color(if on { theme::YELLOW } else { theme::MUTED })).size(px(13.)))
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(color(theme::TEXT_BRIGHT))
+                                    .child("Também permitir controlar a tela"),
+                            ),
                     )
                     .child(div().text_size(px(12.)).line_height(px(17.)).text_color(color(theme::MUTED)).child(
                         "O Claude poderá ler as janelas, tirar capturas de tela e usar o mouse e o teclado. \
@@ -1372,12 +1497,34 @@ impl Workspace {
                     .when(missing_permission, |d| {
                         d.child(
                             div()
-                                .text_size(px(12.))
-                                .line_height(px(17.))
-                                .text_color(color(theme::YELLOW))
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .mt(px(4.))
+                                .px(px(10.))
+                                .py(px(7.))
+                                .rounded(px(6.))
+                                .bg(color(theme::BG))
+                                .border_1()
+                                .border_color(color(theme::YELLOW))
                                 .child(
-                                    "Este computador ainda não deu ao app a permissão de Acessibilidade: o Claude \
-                             vai receber erros até ela ser ativada (veja o cartão na tela inicial).",
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(11.5))
+                                        .line_height(px(16.))
+                                        .text_color(color(theme::YELLOW))
+                                        .child("Permissão de Acessibilidade ainda não concedida neste computador."),
+                                )
+                                .child(
+                                    action_button("approval-grant-screen", None, "Permitir agora", ButtonVariant::Warning)
+                                        .h(px(24.))
+                                        .px(px(8.))
+                                        .text_size(px(11.5))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.check_permissions(Some(rcd_core::permissions::Action::AllowScreenControl), cx);
+                                        })),
                                 ),
                         )
                     }),

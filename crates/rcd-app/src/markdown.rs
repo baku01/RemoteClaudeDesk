@@ -7,12 +7,14 @@ use std::ops::Range;
 
 use gpui::{
     div, prelude::*, px, AnyElement, ClipboardItem, Entity, FontStyle, FontWeight, HighlightStyle, StrikethroughStyle, UnderlineStyle,
+    WeakEntity,
 };
 
 use crate::highlight::{highlight_text, Lang};
 use crate::icons::{icon, Icon};
 use crate::selectable_text::{selection_key, SelectableText, TextSelection};
 use crate::theme::{self, color};
+use crate::workspace::Workspace;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Block {
@@ -305,7 +307,7 @@ pub fn parse_inline(input: &str) -> (String, Vec<(Range<usize>, HighlightStyle)>
 }
 
 /// Renders Markdown into GPUI elements where every text block and code fence is mouse-selectable.
-pub fn render_markdown(item_ix: usize, text: &str, selection: &Entity<TextSelection>) -> AnyElement {
+pub fn render_markdown(item_ix: usize, text: &str, ws: &WeakEntity<Workspace>, selection: &Entity<TextSelection>) -> AnyElement {
     let blocks = parse_blocks(text);
     let mut elements: Vec<AnyElement> = Vec::with_capacity(blocks.len());
 
@@ -376,7 +378,16 @@ pub fn render_markdown(item_ix: usize, text: &str, selection: &Entity<TextSelect
             Block::Code { lang_tag, body } => {
                 let lang = Lang::from_fence(&lang_tag);
                 let label = if lang_tag.is_empty() { "código".to_string() } else { lang_tag };
-                render_selectable_code_card(sel_id, ("md-copy", item_ix * 1000 + block_ix), &label, lang, &body, None, selection)
+                render_selectable_code_card(
+                    sel_id,
+                    ("md-copy", item_ix * 1000 + block_ix),
+                    &label,
+                    lang,
+                    &body,
+                    None,
+                    ws,
+                    selection,
+                )
             }
         };
         elements.push(el);
@@ -411,6 +422,7 @@ pub fn highlighted_multiline(lang: Lang, text: &str) -> (String, Vec<(Range<usiz
 }
 
 /// Syntax-highlighted code block with a clean language header and a one-click Copy button.
+#[allow(clippy::too_many_arguments)]
 pub fn render_selectable_code_card(
     sel_id: u64,
     copy_id: impl Into<gpui::ElementId>,
@@ -418,10 +430,12 @@ pub fn render_selectable_code_card(
     lang: Lang,
     body: &str,
     bg_override: Option<u32>,
+    ws: &WeakEntity<Workspace>,
     selection: &Entity<TextSelection>,
 ) -> AnyElement {
     let (joined, highlights) = highlighted_multiline(lang, body);
     let copy_text = body.to_string();
+    let ws_copy = ws.clone();
     let bg = color(bg_override.unwrap_or(theme::CARD));
     div()
         .flex()
@@ -465,7 +479,12 @@ pub fn render_selectable_code_card(
                         .child(icon(Icon::Copy, color(theme::MUTED)).size(px(11.)))
                         .child("Copiar")
                         .on_click(move |_, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
+                            if ws_copy
+                                .update(cx, |w, cx| w.copy_with_toast(copy_text.clone(), "Código copiado", cx))
+                                .is_err()
+                            {
+                                cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
+                            }
                         }),
                 ),
         )

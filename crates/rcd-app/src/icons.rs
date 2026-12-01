@@ -38,6 +38,9 @@ pub enum Icon {
     Wrap,
     CollapseAll,
     Clock,
+    Camera,
+    Cursor,
+    Maximize,
 }
 
 const HEAD: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="black" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round">"#;
@@ -76,6 +79,9 @@ impl Icon {
             Icon::Wrap => "wrap",
             Icon::CollapseAll => "collapse-all",
             Icon::Clock => "clock",
+            Icon::Camera => "camera",
+            Icon::Cursor => "cursor",
+            Icon::Maximize => "maximize",
         }
     }
 
@@ -128,6 +134,11 @@ impl Icon {
             Icon::Wrap => r#"<path d="M2.5 4h11M2.5 8h8.5a2.2 2.2 0 1 1 0 4.4H8.6M10.2 10.8L8.4 12.4l1.8 1.6M2.5 12h3.2"/>"#,
             Icon::CollapseAll => r#"<path d="M4.5 5.8L8 2.8l3.5 3M4.5 10.2L8 13.2l3.5-3"/>"#,
             Icon::Clock => r#"<circle cx="8" cy="8" r="5.6"/><path d="M8 4.8v3.4l2.4 1.4"/>"#,
+            Icon::Camera => {
+                r#"<path d="M2 5.2c0-.7.5-1.2 1.2-1.2h1.9l1-1.4h3.8l1 1.4h1.9c.7 0 1.2.5 1.2 1.2v6.6c0 .7-.5 1.2-1.2 1.2H3.2c-.7 0-1.2-.5-1.2-1.2z"/><circle cx="8" cy="8.6" r="2.2"/>"#
+            }
+            Icon::Cursor => r#"<path d="M3.2 2.4l9.6 4.4-4.2 1.6-1.6 4.2z"/>"#,
+            Icon::Maximize => r#"<path d="M2.5 6V2.5H6M10 2.5h3.5V6M13.5 10v3.5H10M6 13.5H2.5V10"/>"#,
         }
     }
 
@@ -140,7 +151,7 @@ impl Icon {
     }
 }
 
-const ALL: [Icon; 31] = [
+const ALL: [Icon; 34] = [
     Icon::Logo,
     Icon::Folder,
     Icon::FolderOpen,
@@ -172,6 +183,9 @@ const ALL: [Icon; 31] = [
     Icon::Wrap,
     Icon::CollapseAll,
     Icon::Clock,
+    Icon::Camera,
+    Icon::Cursor,
+    Icon::Maximize,
 ];
 
 pub struct Assets;

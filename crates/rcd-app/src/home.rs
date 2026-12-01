@@ -11,13 +11,14 @@ use rcd_core::identity;
 use crate::icons::{icon, Icon};
 use crate::selectable_text::{selection_key, SelectableText};
 use crate::theme::{self, color};
-use crate::ui::{icon_button, spinner, tooltip};
+use crate::ui::{action_button, badge, icon_button, pulse_dot, spinner, tooltip, ButtonVariant};
 use crate::workspace::{button, header_button, ConnectState, Workspace, EFFORTS, MODELS};
 
 impl Workspace {
     pub fn copy_id(&mut self, cx: &mut Context<Self>) {
         cx.write_to_clipboard(ClipboardItem::new_string(self.my_id.clone()));
         self.id_copied = true;
+        self.show_toast("ID copiado para a área de transferência", theme::GREEN, cx);
         self._id_copied_reset = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_millis(1600)).await;
             let _ = this.update(cx, |this, cx| {
@@ -118,6 +119,7 @@ impl Workspace {
     fn render_hosting_banner(&self, who: String, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .flex()
+            .flex_wrap()
             .items_center()
             .gap(px(12.))
             .px(px(16.))
@@ -126,19 +128,45 @@ impl Workspace {
             .bg(color(theme::WARNING_BG))
             .border_1()
             .border_color(color(theme::YELLOW))
-            .child(icon(Icon::Shield, color(theme::YELLOW)).size(px(18.)))
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(6.))
+                    .when(self.hosting_screen, |d| {
+                        d.child(pulse_dot("host-screen-pulse", px(8.), theme::YELLOW))
+                    })
+                    .child(icon(Icon::Shield, color(theme::YELLOW)).size(px(18.))),
+            )
             .child(
                 div()
                     .flex_1()
-                    .min_w_0()
+                    .min_w(px(220.))
                     .flex()
                     .flex_col()
-                    .gap(px(2.))
+                    .gap(px(3.))
                     .child(
                         div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(color(theme::TEXT_BRIGHT))
-                            .child(format!("{who} está acessando este computador")),
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(color(theme::TEXT_BRIGHT))
+                                    .child(format!("{who} está acessando este computador")),
+                            )
+                            .when(self.hosting_screen, |d| {
+                                d.child(badge(
+                                    Some(Icon::Monitor),
+                                    "Controle de tela ativo",
+                                    theme::YELLOW,
+                                    theme::BG,
+                                    Some(theme::YELLOW),
+                                ))
+                            }),
                     )
                     .child(
                         div()
@@ -151,42 +179,31 @@ impl Workspace {
                             }),
                     ),
             )
-            .when(self.hosting_screen, |d| {
-                d.child(
-                    div()
-                        .id("banner-stop-screen")
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .px(px(12.))
-                        .h(px(30.))
-                        .rounded(px(6.))
-                        .border_1()
-                        .border_color(color(theme::YELLOW))
-                        .text_color(color(theme::TEXT_BRIGHT))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .cursor_pointer()
-                        .hover(|s| s.bg(color(theme::BG)))
-                        .child(icon(Icon::Stop, color(theme::YELLOW)).size(px(13.)))
-                        .child("Retirar controle da tela")
-                        .on_click(cx.listener(|this, _, _, cx| this.stop_screen_control(cx))),
-                )
-            })
             .child(
                 div()
-                    .id("banner-end-hosting")
                     .flex()
+                    .flex_none()
                     .items_center()
-                    .px(px(12.))
-                    .h(px(30.))
-                    .rounded(px(6.))
-                    .bg(color(theme::RED))
-                    .text_color(color(0x1b1d22))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .cursor_pointer()
-                    .hover(|s| s.opacity(0.9))
-                    .child("Encerrar acesso")
-                    .on_click(cx.listener(|this, _, _, cx| this.end_hosting(cx))),
+                    .gap(px(8.))
+                    .when(self.hosting_screen, |d| {
+                        d.child(
+                            action_button(
+                                "banner-stop-screen",
+                                Some(Icon::Stop),
+                                "Retirar controle da tela",
+                                ButtonVariant::Warning,
+                            )
+                            .tooltip(tooltip(
+                                "Impedir que o Claude veja ou controle a tela, mantendo a sessão de arquivos",
+                            ))
+                            .on_click(cx.listener(|this, _, _, cx| this.stop_screen_control(cx))),
+                        )
+                    })
+                    .child(
+                        action_button("banner-end-hosting", Some(Icon::Unplug), "Encerrar acesso", ButtonVariant::Danger)
+                            .tooltip(tooltip("Desconectar imediatamente quem está acessando este computador"))
+                            .on_click(cx.listener(|this, _, _, cx| this.end_hosting(cx))),
+                    ),
             )
     }
 
@@ -208,9 +225,15 @@ impl Workspace {
             .children(self.permission_issues.iter().enumerate().map(|(i, issue)| {
                 div()
                     .flex()
-                    .items_start()
-                    .gap(px(10.))
-                    .child(div().pt(px(6.)).child(dot(theme::YELLOW)))
+                    .items_center()
+                    .gap(px(12.))
+                    .px(px(12.))
+                    .py(px(10.))
+                    .rounded(px(7.))
+                    .bg(color(theme::BG))
+                    .border_1()
+                    .border_color(color(theme::BORDER))
+                    .child(dot(theme::YELLOW))
                     .child(
                         div()
                             .flex()
@@ -218,7 +241,12 @@ impl Workspace {
                             .gap(px(2.))
                             .flex_1()
                             .min_w_0()
-                            .child(div().text_color(color(theme::TEXT_BRIGHT)).child(issue.title.clone()))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(color(theme::TEXT_BRIGHT))
+                                    .child(issue.title.clone()),
+                            )
                             .child(
                                 div()
                                     .text_size(px(12.))
