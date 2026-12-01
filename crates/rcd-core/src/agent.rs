@@ -1041,7 +1041,7 @@ fn file_tool_definitions() -> Value {
         },
         {
             "name": "grep",
-            "description": "Search file contents on the remote computer with a regular expression. Returns `path:line: text` for each match, paths relative to `path`. Skips hidden files, binary files and what .gitignore excludes. Much cheaper than reading files to find something.",
+            "description": "Search file contents on the remote computer with a regular expression. Returns `path:line: text` for each match, paths relative to `path`. Skips hidden files, binary files (so .xlsx, .docx and .pdf are not searched: use xlsx_read with query, or read) and what .gitignore excludes. Much cheaper than reading files to find something.",
             "input_schema": {
                 "type": "object",
                 "properties": {

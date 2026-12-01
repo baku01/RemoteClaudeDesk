@@ -186,10 +186,11 @@ pub async fn read(path: &Path, offset: Option<usize>, limit: Option<usize>) -> O
     }
     // Workbooks, Word and PDF as text, paged like any file.
     let owned = path.to_path_buf();
-    let office = tokio::task::spawn_blocking(move || crate::office::text_of(&owned))
-        .await
-        .ok()
-        .flatten();
+    // A parser that panics (pdf-extract can, on malformed PDFs) is an error, not a plain-text file.
+    let office = match tokio::task::spawn_blocking(move || crate::office::text_of(&owned)).await {
+        Ok(office) => office,
+        Err(e) => return Outcome::err(format!("cannot read the text of {}: {e}", path.display())),
+    };
     let text: String = match office {
         Some(Ok(text)) => text,
         Some(Err(e)) => return Outcome::err(format!("{e:#}")),
