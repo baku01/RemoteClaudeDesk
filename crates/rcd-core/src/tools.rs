@@ -18,6 +18,8 @@ const MAX_LIST_ENTRIES: usize = 1000;
 const MAX_RAW_BYTES: u64 = 8 * 1024 * 1024;
 const DEFAULT_BASH_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_BASH_TIMEOUT: Duration = Duration::from_secs(600);
+/// After the shell exits, how long its output pipes may stay open (see `bash`).
+const DETACHED_GRACE: Duration = Duration::from_millis(500);
 
 /// Result of an op: `ok == false` becomes an `is_error` tool result.
 #[derive(Debug, Clone, PartialEq)]
@@ -265,6 +267,41 @@ fn shell_command(command: &str) -> tokio::process::Command {
     }
 }
 
+/// A pipe read to its end on its own task, so the reader can stop waiting and keep what came.
+struct Drain {
+    buf: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+fn drain(mut pipe: impl tokio::io::AsyncRead + Unpin + Send + 'static) -> Drain {
+    let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = buf.clone();
+    let task = tokio::spawn(async move {
+        let mut chunk = [0u8; 8192];
+        while let Ok(n @ 1..) = pipe.read(&mut chunk).await {
+            sink.lock().unwrap().extend_from_slice(&chunk[..n]);
+        }
+    });
+    Drain { buf, task }
+}
+
+impl Drain {
+    async fn finish(&mut self) -> Vec<u8> {
+        let _ = (&mut self.task).await;
+        self.partial()
+    }
+
+    fn partial(&self) -> Vec<u8> {
+        self.buf.lock().unwrap().clone()
+    }
+}
+
+impl Drop for Drain {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 pub async fn bash(command: &str, cwd: &Path, timeout_ms: Option<u64>) -> Outcome {
     let timeout = timeout_ms
         .map(Duration::from_millis)
@@ -280,22 +317,30 @@ pub async fn bash(command: &str, cwd: &Path, timeout_ms: Option<u64>) -> Outcome
         Ok(c) => c,
         Err(e) => return Outcome::err(format!("cannot start {}: {e}", shell_name())),
     };
-    let mut stdout = child.stdout.take().unwrap();
-    let mut stderr = child.stderr.take().unwrap();
+    let mut stdout = drain(child.stdout.take().unwrap());
+    let mut stderr = drain(child.stderr.take().unwrap());
     let collect = async {
-        let mut out = Vec::new();
-        let mut err = Vec::new();
-        let (r1, r2) = tokio::join!(stdout.read_to_end(&mut out), stderr.read_to_end(&mut err));
-        r1?;
-        r2?;
         let status = child.wait().await?;
-        Ok::<_, std::io::Error>((out, err, status))
+        // A program the command left running (`app &`, a GUI program on Windows) inherited
+        // the pipes and holds them open; the command itself is over, so stop listening.
+        let finished = tokio::time::timeout(DETACHED_GRACE, async { (stdout.finish().await, stderr.finish().await) }).await;
+        let (out, err, detached) = match finished {
+            Ok((out, err)) => (out, err, false),
+            Err(_) => (stdout.partial(), stderr.partial(), true),
+        };
+        Ok::<_, std::io::Error>((out, err, status, detached))
     };
     match tokio::time::timeout(timeout, collect).await {
         Err(_) => Outcome::err(format!("command timed out after {} s and was killed", timeout.as_secs())),
         Ok(Err(e)) => Outcome::err(format!("command failed: {e}")),
-        Ok(Ok((out, err, status))) => {
+        Ok(Ok((out, err, status, detached))) => {
             let mut text = String::from_utf8_lossy(&out).into_owned();
+            if detached {
+                if !text.is_empty() && !text.ends_with('\n') {
+                    text.push('\n');
+                }
+                text.push_str("[a program started by this command is still running; its later output is not captured]\n");
+            }
             let err = String::from_utf8_lossy(&err);
             if !err.trim().is_empty() {
                 if !text.is_empty() && !text.ends_with('\n') {
@@ -474,5 +519,18 @@ mod tests {
         assert!(r.output.starts_with("hi"), "{}", r.output);
         assert!(r.output.contains("[stderr]"), "{}", r.output);
         assert!(r.output.ends_with("[exit code 3]"), "{}", r.output);
+    }
+
+    /// A program left running holds the pipes; the command still ends when its shell does.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bash_returns_when_a_started_program_keeps_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let started = std::time::Instant::now();
+        let r = bash("sleep 30 & echo started", dir.path(), Some(20_000)).await;
+        assert!(started.elapsed() < Duration::from_secs(5), "took {:?}", started.elapsed());
+        assert!(r.ok, "{}", r.output);
+        assert!(r.output.starts_with("started"), "{}", r.output);
+        assert!(r.output.contains("still running"), "{}", r.output);
     }
 }

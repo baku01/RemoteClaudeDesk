@@ -10,7 +10,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// 2: QUIC with device keys instead of plain TCP. 3: screen control (`Op::Screen*`, images in
 /// responses, `HostInfo::screen`).
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 /// UDP port for sessions (QUIC) and NAT traversal; any free port if it is taken.
 pub const DEFAULT_PORT: u16 = 47800;
 /// UDP port the host answers LAN discovery on ("who has ID X?").
@@ -186,6 +186,20 @@ pub enum ScreenAction {
         #[serde(default = "one")]
         clicks: u32,
     },
+    /// Moves the pointer without clicking (hover menus, tooltips).
+    Move {
+        #[serde(default)]
+        element: Option<u32>,
+        #[serde(default)]
+        x: Option<i32>,
+        #[serde(default)]
+        y: Option<i32>,
+    },
+    /// Opens a program by name ("Excel", "Calculadora"), a file or folder path with its
+    /// default program, or a URL; waits for its window and brings it to the front.
+    Open {
+        target: String,
+    },
     /// Types text; clicks `element` first when given.
     Type {
         text: String,
@@ -330,6 +344,8 @@ impl ScreenAction {
                 };
                 format!("{verb} {}", target(element, x, y))
             }
+            ScreenAction::Move { element, x, y } => format!("moveu o mouse para {}", target(element, x, y)),
+            ScreenAction::Open { target } => format!("abriu \"{target}\""),
             ScreenAction::Type { text, .. } => {
                 let shown: String = text.chars().take(30).collect();
                 let more = if text.chars().count() > 30 { "…" } else { "" };

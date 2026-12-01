@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
 use uiautomation::core::{UICacheRequest, UICondition};
-use uiautomation::patterns::{UIExpandCollapsePattern, UIInvokePattern, UISelectionItemPattern, UITogglePattern};
-use uiautomation::types::{ControlType, ExpandCollapseState, Handle, TreeScope, UIProperty};
+use uiautomation::patterns::{UIExpandCollapsePattern, UIInvokePattern, UISelectionItemPattern, UITogglePattern, UIWindowPattern};
+use uiautomation::types::{ControlType, ExpandCollapseState, Handle, TreeScope, UIProperty, WindowVisualState};
 use uiautomation::variants::Variant;
 use uiautomation::{UIAutomation, UIElement};
 use windows::Win32::Foundation::HWND;
@@ -143,7 +143,14 @@ impl Tree {
     /// Brings the window to the front, through UI Automation (allowed where
     /// `SetForegroundWindow` from a background process is not).
     pub fn focus(&mut self, window: &WindowInfo) -> Result<()> {
-        self.element(window)?.set_focus().context("bringing the window to the front")?;
+        let element = self.element(window)?;
+        // A minimized window takes the focus but stays on the taskbar.
+        if window.minimized {
+            if let Ok(p) = element.get_pattern::<UIWindowPattern>() {
+                let _ = p.set_window_visual_state(WindowVisualState::Normal);
+            }
+        }
+        element.set_focus().context("bringing the window to the front")?;
         std::thread::sleep(Duration::from_millis(200));
         Ok(())
     }

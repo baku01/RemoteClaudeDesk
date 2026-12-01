@@ -65,8 +65,10 @@ recebe três ferramentas a mais, para programas sem linha de comando (instalador
 - `screen_state`: lista as janelas abertas e os elementos numerados da janela em foco (botões, campos,
   caixas de seleção, menus, textos), lidos da árvore de acessibilidade (UI Automation no Windows,
   AX no macOS). É texto, normalmente algumas centenas de tokens.
-- `screen_act`: várias ações numa chamada (clicar, digitar, teclas como `ctrl+s`, rolar, arrastar,
-  trazer janela para a frente, esperar). Um clique num **número de elemento** é feito pela própria
+- `screen_act`: várias ações numa chamada (abrir um programa, arquivo ou endereço, clicar, mover o
+  mouse, digitar, teclas como `ctrl+s`, rolar, arrastar, trazer janela para a frente, esperar).
+  `open` acha o programa pelo nome usual ("Excel", "Calculadora"; no Windows também pelo menu
+  Iniciar, no macOS também pelo Spotlight) e espera a janela abrir. Um clique num **número de elemento** é feito pela própria
   acessibilidade (Invoke/Toggle/Select no Windows, `AXPress` no macOS), sem mexer no ponteiro; o
   mouse só entra quando o elemento não oferece essa ação ou quando o alvo é um ponto de uma captura.
   A resposta traz só o que mudou na janela.

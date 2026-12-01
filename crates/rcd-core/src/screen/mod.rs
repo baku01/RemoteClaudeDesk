@@ -16,6 +16,7 @@
 
 mod capture;
 mod input;
+mod launch;
 mod view;
 
 #[cfg(target_os = "macos")]
@@ -47,6 +48,8 @@ const MAX_CHILDREN: usize = 200;
 const SETTLE: Duration = Duration::from_millis(600);
 const MAX_WAIT_MS: u64 = 10_000;
 const MAX_WINDOWS: usize = 15;
+/// How long `open` waits for the program's window (a cold Excel takes several seconds).
+const OPEN_WAIT: Duration = Duration::from_secs(15);
 
 /// The session's screen thread. Cloning shares it; it stops when the last clone is dropped.
 #[derive(Clone)]
@@ -101,6 +104,8 @@ struct Worker {
     mapping: Option<Mapping>,
     /// Element steps of the current `act` that fell back to the mouse.
     mouse_fallbacks: usize,
+    /// Lines the current `act` adds to its answer (what `open` found).
+    notes: Vec<String>,
 }
 
 impl Worker {
@@ -234,6 +239,7 @@ impl Worker {
         }
         let total = actions.len();
         self.mouse_fallbacks = 0;
+        self.notes.clear();
         let mut failure = None;
         for (i, action) in actions.into_iter().enumerate() {
             if !self.allowed() {
@@ -247,6 +253,10 @@ impl Worker {
         }
         std::thread::sleep(SETTLE);
         let mut out = failure.clone().unwrap_or_else(|| format!("Done ({total} steps).\n"));
+        for note in self.notes.drain(..) {
+            out.push_str(&note);
+            out.push('\n');
+        }
         if self.mouse_fallbacks > 0 {
             out.push_str(&format!(
                 "{} element click(s) had no accessibility action and used the mouse at the element's center.\n",
@@ -302,6 +312,11 @@ impl Worker {
                 self.input()?.type_text(text)
             }
             ScreenAction::Key { keys } => self.input()?.keys(keys),
+            ScreenAction::Move { element, x, y } => {
+                let at = self.point(*element, *x, *y)?;
+                self.input()?.move_to(at)
+            }
+            ScreenAction::Open { target } => self.open(target),
             ScreenAction::Scroll {
                 direction,
                 amount,
@@ -331,6 +346,45 @@ impl Worker {
             ScreenAction::Wait { ms } => {
                 std::thread::sleep(Duration::from_millis((*ms).min(MAX_WAIT_MS)));
                 Ok(())
+            }
+        }
+    }
+}
+
+impl Worker {
+    /// Starts the program and waits until its window is in front: a new window, or (for a
+    /// program that was already running) a change of the front window.
+    fn open(&mut self, target: &str) -> Result<()> {
+        let before = windows().unwrap_or_default();
+        let front_before = before.iter().find(|w| w.focused).map(|w| w.id);
+        let found = launch::open(target)?;
+        let started = std::time::Instant::now();
+        loop {
+            std::thread::sleep(Duration::from_millis(300));
+            if !self.allowed() {
+                bail!(STOPPED);
+            }
+            let now = windows().unwrap_or_default();
+            if let Some(new) = now.iter().find(|w| !before.iter().any(|b| b.id == w.id)) {
+                if !new.focused {
+                    let _ = self.focus(new);
+                }
+                self.notes.push(format!("Opened {found}: {} is in front.", new.label()));
+                return Ok(());
+            }
+            if let Some(front) = now.iter().find(|w| w.focused) {
+                if Some(front.id) != front_before {
+                    self.notes.push(format!("Opened {found}: {} is in front.", front.label()));
+                    return Ok(());
+                }
+            }
+            if started.elapsed() > OPEN_WAIT {
+                self.notes.push(format!(
+                    "Started {found}, but no new window showed up in {} s; it may still be \
+                     loading or have opened in the background. Check with screen_state.",
+                    OPEN_WAIT.as_secs()
+                ));
+                return Ok(());
             }
         }
     }

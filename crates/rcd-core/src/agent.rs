@@ -823,6 +823,8 @@ const SCREEN_PROMPT: &str = "\n\n\
     - Start with screen_state: it lists the open windows and the numbered elements of the focused one, as \
       text. Act on elements by number with screen_act, and batch the steps of one form into one call.\n\
     - screen_act answers with what changed, so you rarely need to read the window again.\n\
+    - To start a program, or open a file or URL in its program, use screen_act's open action, not bash: \
+      it finds programs by their usual name (\"Excel\", \"Calculadora\") and waits for the window.\n\
     - Take a screenshot only when the elements do not show what you need (games, canvases, images, apps \
       that list nothing). Screenshots are costly; to read small text, zoom into a region of the last one \
       instead of taking another.\n\
@@ -895,6 +897,13 @@ fn screen_tool_definitions() -> Value {
                                     "button": { "enum": ["left", "right", "middle"] },
                                     "clicks": { "type": "integer", "minimum": 1, "maximum": 3, "description": "2 for a double click." }
                                 })), "required": ["action"] },
+                                { "type": "object", "description": "Move the pointer without clicking (to open hover menus or tooltips).", "properties": with_target(json!({
+                                    "action": { "const": "move" }
+                                })), "required": ["action"] },
+                                { "type": "object", "description": "Open a program by name (Excel, Calculadora, Visual Studio Code), a file or folder path in its default program, or a URL; waits for the window and brings it to the front.", "properties": {
+                                    "action": { "const": "open" },
+                                    "target": { "type": "string" }
+                                }, "required": ["action", "target"] },
                                 { "type": "object", "description": "Type text (newlines press Enter); clicks `element` first when given.", "properties": {
                                     "action": { "const": "type" },
                                     "text": { "type": "string" },

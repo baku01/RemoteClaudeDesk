@@ -426,6 +426,9 @@ impl Tree {
     pub fn focus(&mut self, window: &WindowInfo) -> Result<()> {
         let (app, win) = self.window(window)?;
         app.set("AXFrontmost", &CFBoolean::true_value().as_CFType());
+        if window.minimized {
+            win.set("AXMinimized", &CFBoolean::false_value().as_CFType());
+        }
         win.perform("AXRaise");
         std::thread::sleep(Duration::from_millis(250));
         Ok(())
