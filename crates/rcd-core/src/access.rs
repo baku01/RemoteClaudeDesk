@@ -115,12 +115,21 @@ pub fn writable_roots(root: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Like `Path::exists`, except a trailing `..` only counts as existing if its parent exists too.
+/// Windows collapses `missing\..` lexically before checking the filesystem, whereas POSIX fails.
+fn exists_strict(path: &Path) -> bool {
+    if matches!(path.components().next_back(), Some(std::path::Component::ParentDir)) {
+        return path.parent().is_some_and(exists_strict) && path.exists();
+    }
+    path.exists()
+}
+
 /// Whether `path` (which may not exist yet) is inside `dir` (resolved), once links and `..`
 /// are resolved through its nearest existing ancestor.
 pub fn inside(path: &Path, dir: &Path) -> bool {
     let mut existing = path.to_path_buf();
     let mut rest = Vec::new();
-    while !existing.exists() {
+    while !exists_strict(&existing) {
         match (existing.file_name(), existing.parent()) {
             (Some(name), Some(parent)) => {
                 rest.push(name.to_owned());

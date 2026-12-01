@@ -81,7 +81,7 @@ pub fn grep(dir: &Path, q: &GrepQuery) -> Result<String> {
                     break 'walk;
                 }
                 let shown: String = text.trim().chars().take(MAX_MATCH_CHARS).collect();
-                out.push_str(&format!("{}:{number}: {shown}\n", rel.display()));
+                out.push_str(&format!("{}:{number}: {shown}\n", slash_path(rel)));
                 count += 1;
                 in_file = true;
             }
@@ -120,7 +120,7 @@ pub fn glob(dir: &Path, pattern: &str, limit: Option<usize>) -> Result<String> {
         }
         let modified = entry.metadata().ok().and_then(|m| m.modified().ok());
         let dir = entry.file_type().is_some_and(|t| t.is_dir());
-        found.push((modified, rel.display().to_string(), dir));
+        found.push((modified, slash_path(rel), dir));
     }
     if found.is_empty() {
         return Ok("No files found.".into());
@@ -154,9 +154,13 @@ fn matcher(pattern: &str) -> Result<GlobMatcher> {
     Ok(glob.with_context(|| format!("invalid glob {pattern}"))?.compile_matcher())
 }
 
+fn slash_path(rel: &Path) -> String {
+    rel.to_string_lossy().replace('\\', "/")
+}
+
 fn matches(m: &GlobMatcher, rel: &Path) -> bool {
     // Globs use `/`; Windows paths use `\`.
-    m.is_match(rel.to_string_lossy().replace('\\', "/"))
+    m.is_match(slash_path(rel))
 }
 
 #[cfg(test)]
