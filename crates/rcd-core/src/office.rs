@@ -806,7 +806,9 @@ fn replace_part(path: &Path, name: &str, content: &str) -> Result<()> {
         let mut zip = zip::ZipWriter::new(std::fs::File::create(tmp)?);
         for i in 0..source.len() {
             let part = source.by_index_raw(i)?;
-            if part.name() == name {
+            // The stored bytes, as `ZipArchive::by_name` matches: decoding the name can fail,
+            // and a part that cannot be decoded is not the one being replaced either.
+            if part.name_raw() == name.as_bytes() {
                 continue;
             }
             zip.raw_copy_file(part)?;

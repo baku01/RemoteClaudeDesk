@@ -53,7 +53,7 @@ regex = "1"
 
 # Office documents (see `office`): workbooks read and written in place with formatting kept
 # (the crate goose's computer controller uses), Word edited directly in its XML so nothing
-# else in the file changes (same `zip` as umya), PDF text.
+# else in the file changes (`zip` 9; umya still brings its own 8.x), PDF text.
 umya-spreadsheet = "3"
 zip = { version = "9.0", default-features = false, features = ["deflate"] }
 pdf-extract = "0.12"
