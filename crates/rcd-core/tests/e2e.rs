@@ -5,7 +5,7 @@
 use std::sync::Mutex;
 use std::time::Duration;
 
-use rcd_core::agent::{Agent, AgentConfig, AgentEvent};
+use rcd_core::agent::{Agent, AgentConfig, AgentEvent, Backend};
 use rcd_core::controller::{self, ConnectStatus, RemoteSession, SessionEvent};
 use rcd_core::host::{self, HostConfig, HostEvent};
 use rcd_core::identity::{self, Identity};
@@ -105,8 +105,16 @@ async fn fake_stun() -> String {
 /// Accepts (or rejects) the next connection request, like a click in the dialog, and reports
 /// the verification code it showed.
 fn decide(
-    mut events: mpsc::UnboundedReceiver<HostEvent>,
+    events: mpsc::UnboundedReceiver<HostEvent>,
     accept: bool,
+) -> (mpsc::UnboundedReceiver<HostEvent>, mpsc::UnboundedReceiver<String>) {
+    decide_with(events, accept.then_some(false))
+}
+
+/// `Some(screen)` accepts, with or without screen control; `None` rejects.
+fn decide_with(
+    mut events: mpsc::UnboundedReceiver<HostEvent>,
+    answer: Option<bool>,
 ) -> (mpsc::UnboundedReceiver<HostEvent>, mpsc::UnboundedReceiver<String>) {
     let (tx, rx) = mpsc::unbounded_channel();
     let (code_tx, code_rx) = mpsc::unbounded_channel();
@@ -116,10 +124,9 @@ fn decide(
                 HostEvent::Incoming(req) => {
                     assert_eq!(req.client_name, identity::machine_name());
                     let _ = code_tx.send(req.code.clone());
-                    if accept {
-                        req.accept(false)
-                    } else {
-                        req.reject()
+                    match answer {
+                        Some(screen) => req.accept(screen),
+                        None => req.reject(),
                     }
                 }
                 other => {
@@ -389,11 +396,24 @@ async fn host_punches_towards_a_knock() {
 /// A fake proxy: answers each /v1/messages with the next scripted SSE reply and records the
 /// request bodies.
 async fn fake_proxy(replies: Vec<String>) -> (String, mpsc::UnboundedReceiver<Value>) {
+    let (url, mut raw) = fake_api(replies.into_iter().map(|r| (200, r)).collect()).await;
+    let (tx, rx) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Some((_, body)) = raw.recv().await {
+            let _ = tx.send(body);
+        }
+    });
+    (url, rx)
+}
+
+/// Answers each request with the next `(status, body)`, SSE when 200, and records the request
+/// head (lowercased) and body.
+async fn fake_api(replies: Vec<(u16, String)>) -> (String, mpsc::UnboundedReceiver<(String, Value)>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let (tx, rx) = mpsc::unbounded_channel();
     tokio::spawn(async move {
-        for reply in replies {
+        for (status, reply) in replies {
             let (mut s, _) = listener.accept().await.unwrap();
             let mut buf = Vec::new();
             let body = loop {
@@ -415,8 +435,17 @@ async fn fake_proxy(replies: Vec<String>) -> (String, mpsc::UnboundedReceiver<Va
                     }
                 }
             };
-            tx.send(serde_json::from_slice(&body).unwrap()).unwrap();
-            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+            let text = String::from_utf8_lossy(&buf).to_string();
+            let request_head = text[..text.find("\r\n\r\n").unwrap()].to_ascii_lowercase();
+            tx.send((request_head, serde_json::from_slice(&body).unwrap())).unwrap();
+            let head = if status == 200 {
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n".to_string()
+            } else {
+                format!(
+                    "HTTP/1.1 {status} Busy\r\nContent-Type: application/json\r\nRetry-After: 0\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    reply.len()
+                )
+            };
             s.write_all(head.as_bytes()).await.unwrap();
             s.write_all(reply.as_bytes()).await.unwrap();
             s.shutdown().await.unwrap();
@@ -466,6 +495,7 @@ async fn agent_runs_claude_tool_calls_on_the_remote_host() {
 
     let mut agent = Agent::new(
         AgentConfig {
+            backend: Backend::Proxy,
             base_url: url,
             api_key: None,
             model: "claude-haiku-4-5-20251001".into(),
@@ -507,4 +537,161 @@ async fn agent_runs_claude_tool_calls_on_the_remote_host() {
     );
     assert_eq!(m2[2]["content"][0]["tool_use_id"], json!("toolu_1"));
     assert!(second["system"].as_str().unwrap().contains("test-host"));
+    // Nothing the proxy does not expect.
+    assert!(first.get("cache_control").is_none() && first.get("thinking").is_none());
+}
+
+/// Straight to the API: the key in `x-api-key`, automatic caching, visible thinking, a retry
+/// after an overload, and thinking blocks (signed and redacted) replayed untouched.
+#[tokio::test]
+async fn agent_calls_the_anthropic_api_directly() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "oi\n").unwrap();
+    let (pair, events) = lan_pair(dir.path());
+    let _events = decide(events, true);
+    let (session, info, _session_events) = step("connect", connect(&pair.controller, &pair.id(), &Statuses::default()))
+        .await
+        .unwrap();
+
+    let overloaded = r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#.to_string();
+    let tool_round = sse(&[
+        json!({"type": "message_start", "message": {"id": "m1", "role": "assistant", "content": []}}),
+        json!({"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": ""}}),
+        json!({"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "Ler o arquivo."}}),
+        json!({"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": "sig1"}}),
+        json!({"type": "content_block_stop", "index": 0}),
+        json!({"type": "content_block_start", "index": 1, "content_block": {"type": "redacted_thinking", "data": "enc"}}),
+        json!({"type": "content_block_stop", "index": 1}),
+        json!({"type": "content_block_start", "index": 2, "content_block": {"type": "tool_use", "id": "toolu_1", "name": "read", "input": {}}}),
+        json!({"type": "content_block_delta", "index": 2, "delta": {"type": "input_json_delta", "partial_json": "{\"path\": \"a.txt\"}"}}),
+        json!({"type": "content_block_stop", "index": 2}),
+        json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}}),
+        json!({"type": "message_stop"}),
+    ]);
+    let final_round = sse(&[
+        json!({"type": "message_start", "message": {"id": "m2", "role": "assistant", "content": []}}),
+        json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+        json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Diz oi."}}),
+        json!({"type": "content_block_stop", "index": 0}),
+        json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}}),
+        json!({"type": "message_stop"}),
+    ]);
+    let (url, mut requests) = fake_api(vec![(529, overloaded), (200, tool_round), (200, final_round)]).await;
+
+    let mut agent = Agent::new(
+        AgentConfig {
+            backend: Backend::Anthropic,
+            base_url: url,
+            api_key: Some("sk-ant-test".into()),
+            model: "claude-opus-5-5".into(),
+            effort: Some("medium".into()),
+        },
+        &info,
+    );
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    agent.run_turn("o que diz a.txt?", &session, &tx).await.unwrap();
+    let mut seen = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        seen.push(ev);
+    }
+    assert!(seen.contains(&AgentEvent::ThinkingDelta("Ler o arquivo.".into())), "{seen:?}");
+    assert!(seen.contains(&AgentEvent::TextDelta("Diz oi.".into())), "{seen:?}");
+
+    let (_, refused) = requests.recv().await.unwrap();
+    let (head, first) = requests.recv().await.unwrap();
+    let (_, second) = requests.recv().await.unwrap();
+    assert_eq!(refused, first, "the retry resends the same request");
+    assert!(head.contains("x-api-key: sk-ant-test"), "{head}");
+    assert!(head.contains("anthropic-version: 2023-06-01"), "{head}");
+    assert!(!head.contains("authorization:"), "{head}");
+    assert_eq!(first["cache_control"], json!({"type": "ephemeral"}));
+    assert_eq!(first["thinking"], json!({"type": "adaptive", "display": "summarized"}));
+    assert_eq!(first["output_config"]["effort"], json!("medium"));
+    let replayed = &second["messages"][1]["content"];
+    assert_eq!(
+        replayed[0],
+        json!({"type": "thinking", "thinking": "Ler o arquivo.", "signature": "sig1"})
+    );
+    assert_eq!(replayed[1], json!({"type": "redacted_thinking", "data": "enc"}));
+    assert_eq!(replayed[2]["type"], json!("tool_use"));
+    assert_eq!(
+        second["messages"][0], first["messages"][0],
+        "history is append-only, so the cache keeps hitting"
+    );
+
+    // Haiku 4.5 rejects adaptive thinking and effort: neither is sent.
+    let (url, mut requests) = fake_api(vec![(
+        200,
+        sse(&[
+            json!({"type": "message_start", "message": {"id": "m3", "role": "assistant", "content": []}}),
+            json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}}),
+            json!({"type": "message_stop"}),
+        ]),
+    )])
+    .await;
+    let mut haiku = Agent::new(
+        AgentConfig {
+            backend: Backend::Anthropic,
+            base_url: url,
+            api_key: Some("sk-ant-test".into()),
+            model: "claude-haiku-4-5-20251001".into(),
+            effort: Some("high".into()),
+        },
+        &info,
+    );
+    haiku.run_turn("oi", &session, &tx).await.unwrap();
+    let (_, body) = requests.recv().await.unwrap();
+    assert!(body.get("thinking").is_none() && body.get("output_config").is_none(), "{body}");
+    assert_eq!(body["cache_control"], json!({"type": "ephemeral"}));
+}
+
+/// Screen control is the host user's decision: refused in a session accepted without it, and
+/// refused again as soon as they take it back. No screen op runs here before that, so the test
+/// never touches the real screen.
+#[tokio::test]
+async fn screen_tools_need_the_hosts_permission_and_stop_when_taken_back() {
+    use rcd_core::protocol::{Op, ScreenAction};
+    let dir = tempfile::tempdir().unwrap();
+
+    let (pair, events) = lan_pair(dir.path());
+    let _events = decide(events, true);
+    let (session, info, _session_events) = step("connect", connect(&pair.controller, &pair.id(), &Statuses::default()))
+        .await
+        .unwrap();
+    assert!(!info.screen);
+    for op in [
+        Op::ScreenState { window: None, query: None },
+        Op::ScreenAct {
+            actions: vec![ScreenAction::Key { keys: "enter".into() }],
+        },
+    ] {
+        let out = step("screen op", session.call(op)).await.unwrap();
+        assert!(!out.ok && out.output.contains("did not allow"), "{}", out.output);
+    }
+
+    let (pair, events) = lan_pair(dir.path());
+    let (mut host_events, _codes) = decide_with(events, Some(true));
+    let (session, info, _session_events) = step("connect", connect(&pair.controller, &pair.id(), &Statuses::default()))
+        .await
+        .unwrap();
+    assert!(info.screen);
+    pair.host.stop_screen();
+    step("screen stopped", async {
+        while let Some(ev) = host_events.recv().await {
+            if matches!(ev, HostEvent::ScreenStopped) {
+                return;
+            }
+        }
+        panic!("host events ended");
+    })
+    .await;
+    let out = step(
+        "screen act",
+        session.call(Op::ScreenAct {
+            actions: vec![ScreenAction::Wait { ms: 1 }],
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!out.ok && out.output.contains("took back the screen"), "{}", out.output);
 }

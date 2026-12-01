@@ -156,6 +156,8 @@ pub struct TextField {
     placeholder: SharedString,
     multiline: bool,
     mono: bool,
+    /// Shows `*` instead of the text and refuses copy and cut (API keys).
+    masked: bool,
     /// Horizontal scroll offset for single-line fields.
     scroll_x: Pixels,
     /// Layout captured during the most recent paint, used for mouse hit-testing & vertical motion.
@@ -187,6 +189,7 @@ impl TextField {
             placeholder: placeholder.into(),
             multiline,
             mono: false,
+            masked: false,
             scroll_x: Pixels::ZERO,
             layout: None,
             is_selecting: false,
@@ -200,6 +203,21 @@ impl TextField {
     pub fn mono(mut self) -> Self {
         self.mono = true;
         self
+    }
+
+    pub fn masked(mut self) -> Self {
+        self.masked = true;
+        self
+    }
+
+    /// The text as painted. Masked, every character becomes as many `*` as its UTF-8 bytes,
+    /// so byte offsets (caret, selection, hit-testing) mean the same in both strings.
+    fn shown(&self) -> SharedString {
+        if self.masked {
+            self.content.chars().map(|c| "*".repeat(c.len_utf8())).collect::<String>().into()
+        } else {
+            self.content.clone().into()
+        }
     }
 
     pub fn text(&self) -> &str {
@@ -527,13 +545,13 @@ impl TextField {
     }
 
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.selected.is_empty() {
+        if !self.selected.is_empty() && !self.masked {
             cx.write_to_clipboard(ClipboardItem::new_string(self.content[self.selected.clone()].to_string()));
         }
     }
 
     fn cut(&mut self, _: &Cut, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.selected.is_empty() {
+        if !self.selected.is_empty() && !self.masked {
             cx.write_to_clipboard(ClipboardItem::new_string(self.content[self.selected.clone()].to_string()));
             self.replace_range_internal(self.selected.clone(), "", true, cx);
         }
@@ -848,11 +866,7 @@ impl Element for TextFieldElement {
         let field = self.field.read(cx);
         let multiline = field.multiline;
         let is_placeholder = field.content.is_empty();
-        let display_text: SharedString = if is_placeholder {
-            field.placeholder.clone()
-        } else {
-            field.content.clone().into()
-        };
+        let display_text: SharedString = if is_placeholder { field.placeholder.clone() } else { field.shown() };
         let marked = if is_placeholder { None } else { field.marked.clone() };
         let text_style = window.text_style();
         let font_size = text_style.font_size.to_pixels(window.rem_size());
@@ -914,11 +928,7 @@ impl Element for TextFieldElement {
         let focused = field.focus.is_focused(window);
         let mut scroll_x = field.scroll_x;
 
-        let display_text: SharedString = if is_placeholder {
-            field.placeholder.clone()
-        } else {
-            field.content.clone().into()
-        };
+        let display_text: SharedString = if is_placeholder { field.placeholder.clone() } else { field.shown() };
         let marked = if is_placeholder { None } else { field.marked.clone() };
         let text_style = window.text_style();
         let font_size = text_style.font_size.to_pixels(window.rem_size());

@@ -12,12 +12,20 @@
 //! - Large results come back compressed with a pointer to the original under
 //!   `~/.claude-code-proxy/originals/` on *this* machine; a `read` of that path is served
 //!   locally instead of on the host.
+//!
+//! The same loop can instead call the Anthropic API directly (`Backend::Anthropic`), billed per
+//! token to the user's API key. Nothing compresses for us there, so the request asks for
+//! automatic prompt caching (the whole history up to its newest block is cached, and each
+//! request reads the previous prefix at a tenth of the price), tool results are capped lower,
+//! and the thinking the proxy used to show is requested explicitly.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{anyhow, bail, Result};
 use futures_util::future::BoxFuture;
 use futures_util::StreamExt as _;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -26,16 +34,99 @@ use crate::protocol::{HostInfo, Op};
 use crate::tools::{self, Outcome};
 
 pub const DEFAULT_PROXY_URL: &str = "http://127.0.0.1:8788";
+pub const ANTHROPIC_API_URL: &str = "https://api.anthropic.com";
 pub const DEFAULT_MODEL: &str = "claude-opus-5-5";
 pub const DEFAULT_EFFORT: &str = "high";
 const MAX_TOKENS: u32 = 32_000;
-const MAX_RESULT_CHARS: usize = 200_000;
+/// Through the proxy, which compresses large results itself (keeping the original).
+const MAX_RESULT_CHARS_PROXY: usize = 200_000;
+/// Straight to the API, where every character is paid for and then re-read from cache on every
+/// later request: about 12,000 tokens, close to Claude Code's own limits. The system prompt
+/// (`system_prompt`) states this number.
+const MAX_RESULT_CHARS_API: usize = 50_000;
+/// Retries of an API request refused for load (429, 5xx, 529) before anything streamed.
+const MAX_RETRIES: u32 = 3;
+const SETTINGS_FILE: &str = "claude.json";
+
+/// Where Claude runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Backend {
+    /// The local Claude Code proxy, on the user's Claude subscription.
+    #[default]
+    Proxy,
+    /// The Anthropic Messages API, billed per token to the user's API key.
+    Anthropic,
+}
+
+/// The user's choice in the app, in `claude.json` in the config directory.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ClaudeSettings {
+    #[serde(default)]
+    pub backend: Backend,
+    /// The Anthropic API key, kept in a file only this user can read and never sent anywhere
+    /// but the API.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
+}
+
+impl ClaudeSettings {
+    pub fn path() -> Result<PathBuf> {
+        Ok(crate::identity::config_dir()?.join(SETTINGS_FILE))
+    }
+
+    /// The saved settings, or the defaults (the proxy) when there are none.
+    pub fn load() -> Self {
+        Self::path()
+            .ok()
+            .and_then(|p| std::fs::read(p).ok())
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self) -> Result<()> {
+        let path = Self::path()?;
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let json = serde_json::to_vec_pretty(self)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&path)?;
+        // `mode` only applies to new files; an older one is narrowed too.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        std::io::Write::write_all(&mut file, &json)?;
+        Ok(())
+    }
+
+    /// `sk-ant-…WXYZ`, to show which key is saved without showing it.
+    pub fn key_hint(&self) -> Option<String> {
+        let key = self.api_key.as_deref()?.trim();
+        let chars: Vec<char> = key.chars().collect();
+        if chars.len() < 12 {
+            return Some("…".into());
+        }
+        let head: String = chars[..7].iter().collect();
+        let tail: String = chars[chars.len() - 4..].iter().collect();
+        Some(format!("{head}…{tail}"))
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct AgentConfig {
-    /// Base URL of the proxy; `/v1/messages` is appended.
+    pub backend: Backend,
+    /// Base URL of the proxy or the API; `/v1/messages` is appended.
     pub base_url: String,
-    /// Only needed when the proxy sets `CLAUDE_PROXY_TOKEN`.
+    /// The API key (`Backend::Anthropic`), or the proxy's `CLAUDE_PROXY_TOKEN` if it sets one.
     pub api_key: Option<String>,
     pub model: String,
     /// low | medium | high | xhigh | max
@@ -43,16 +134,78 @@ pub struct AgentConfig {
 }
 
 impl AgentConfig {
-    /// `RCD_PROXY_URL`, `RCD_PROXY_TOKEN`, `RCD_MODEL`, `RCD_EFFORT`.
+    /// The defaults and the environment only (see `from_settings`).
     pub fn from_env() -> Self {
+        Self::from_settings(&ClaudeSettings::default())
+    }
+
+    /// The user's settings, overridden by the environment: `RCD_BACKEND` (`proxy` or
+    /// `anthropic`), `RCD_PROXY_URL`, `RCD_PROXY_TOKEN`, `ANTHROPIC_API_KEY` (when no key is
+    /// saved), `ANTHROPIC_BASE_URL`, `RCD_MODEL`, `RCD_EFFORT`.
+    pub fn from_settings(settings: &ClaudeSettings) -> Self {
         let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
+        let backend = match var("RCD_BACKEND").as_deref().map(str::trim) {
+            Some("anthropic" | "api") => Backend::Anthropic,
+            Some("proxy") => Backend::Proxy,
+            _ => settings.backend,
+        };
+        let (base_url, api_key) = match backend {
+            Backend::Proxy => (
+                var("RCD_PROXY_URL").unwrap_or_else(|| DEFAULT_PROXY_URL.into()),
+                var("RCD_PROXY_TOKEN"),
+            ),
+            Backend::Anthropic => (
+                var("ANTHROPIC_BASE_URL").unwrap_or_else(|| ANTHROPIC_API_URL.into()),
+                settings
+                    .api_key
+                    .clone()
+                    .filter(|k| !k.trim().is_empty())
+                    .or_else(|| var("ANTHROPIC_API_KEY")),
+            ),
+        };
         Self {
-            base_url: var("RCD_PROXY_URL").unwrap_or_else(|| DEFAULT_PROXY_URL.into()),
-            api_key: var("RCD_PROXY_TOKEN"),
+            backend,
+            base_url,
+            api_key: api_key.map(|k| k.trim().to_string()),
             model: var("RCD_MODEL").unwrap_or_else(|| DEFAULT_MODEL.into()),
             effort: Some(var("RCD_EFFORT").unwrap_or_else(|| DEFAULT_EFFORT.into())),
         }
     }
+
+    fn max_result_chars(&self) -> usize {
+        match self.backend {
+            Backend::Proxy => MAX_RESULT_CHARS_PROXY,
+            Backend::Anthropic => MAX_RESULT_CHARS_API,
+        }
+    }
+
+    /// For error messages.
+    fn service(&self) -> &'static str {
+        match self.backend {
+            Backend::Proxy => "o proxy",
+            Backend::Anthropic => "a API da Anthropic",
+        }
+    }
+}
+
+/// Models from before adaptive thinking: the API answers 400 to `thinking: adaptive` and, but
+/// for Opus 4.5, to `output_config.effort`.
+const PRE_ADAPTIVE: [&str; 7] = [
+    "claude-3",
+    "claude-haiku-4",
+    "claude-sonnet-4-2",
+    "claude-sonnet-4-5",
+    "claude-opus-4-2",
+    "claude-opus-4-1",
+    "claude-opus-4-5",
+];
+
+fn adaptive_thinking(model: &str) -> bool {
+    !PRE_ADAPTIVE.iter().any(|p| model.starts_with(p))
+}
+
+fn effort_supported(model: &str) -> bool {
+    adaptive_thinking(model) || model.starts_with("claude-opus-4-5")
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -78,8 +231,30 @@ pub enum AgentEvent {
     },
 }
 
+/// Whether Claude can be reached as configured, without spending tokens: the proxy answers, or
+/// the API accepts the key (listing models is free).
+pub async fn check(config: &AgentConfig) -> bool {
+    match config.backend {
+        Backend::Proxy => check_proxy(&config.base_url).await,
+        Backend::Anthropic => {
+            let Some(key) = &config.api_key else { return false };
+            let Ok(client) = reqwest::Client::builder().timeout(Duration::from_secs(5)).build() else {
+                return false;
+            };
+            let url = format!("{}/v1/models?limit=1", config.base_url.trim_end_matches('/'));
+            client
+                .get(url)
+                .header("x-api-key", key)
+                .header("anthropic-version", "2023-06-01")
+                .send()
+                .await
+                .is_ok_and(|r| r.status().is_success())
+        }
+    }
+}
+
 /// Lightweight check whether the local Claude Code proxy is reachable.
-pub async fn check_proxy(base_url: &str) -> bool {
+async fn check_proxy(base_url: &str) -> bool {
     let url = format!("{}/", base_url.trim_end_matches('/'));
     let Ok(client) = reqwest::Client::builder().timeout(std::time::Duration::from_millis(1500)).build() else {
         return false;
@@ -110,9 +285,9 @@ pub struct Agent {
 impl Agent {
     pub fn new(config: AgentConfig, host: &HostInfo) -> Self {
         Self {
+            system: system_prompt(host, config.backend),
             config,
             client: reqwest::Client::new(),
-            system: system_prompt(host),
             tools: tool_definitions(host.screen),
             messages: Vec::new(),
         }
@@ -169,7 +344,7 @@ impl Agent {
                     input: input.clone(),
                 });
                 let outcome = run_tool(&name, &input, runner).await;
-                let output = tools::truncate_middle(&outcome.output, MAX_RESULT_CHARS);
+                let output = tools::truncate_middle(&outcome.output, self.config.max_result_chars());
                 let _ = events.send(AgentEvent::ToolFinished {
                     id: id.clone(),
                     ok: outcome.ok,
@@ -240,49 +415,87 @@ impl Agent {
             "tools": self.tools,
             "messages": self.messages,
         });
-        if let Some(effort) = &self.config.effort {
+        let model = self.config.model.as_str();
+        let direct = self.config.backend == Backend::Anthropic;
+        if let Some(effort) = self.config.effort.as_ref().filter(|_| !direct || effort_supported(model)) {
             body["output_config"] = json!({ "effort": effort });
+        }
+        if direct {
+            // Automatic caching: everything up to the newest block is cached, and the next
+            // request (same system, tools and history, plus more) reads it at 10% of the price.
+            body["cache_control"] = json!({ "type": "ephemeral" });
+            // Claude 5 models think by default but hide it; ask for the summary the thread shows
+            // (billed the same). Older Opus and Sonnet 4.x think only when asked.
+            if adaptive_thinking(model) {
+                body["thinking"] = json!({ "type": "adaptive", "display": "summarized" });
+            }
         }
         body
     }
 
-    /// One streamed request; returns the assistant content blocks and the stop reason.
-    async fn request(&self, events: &UnboundedSender<AgentEvent>) -> Result<(Vec<Value>, String)> {
+    fn send(&self) -> reqwest::RequestBuilder {
         let url = format!("{}/v1/messages", self.config.base_url.trim_end_matches('/'));
-        let mut req = self
+        let req = self
             .client
             .post(&url)
             .header("anthropic-version", "2023-06-01")
-            .header("x-api-key", self.config.api_key.as_deref().unwrap_or("local"))
             .json(&self.request_body());
-        if let Some(key) = &self.config.api_key {
-            req = req.bearer_auth(key);
+        match (self.config.backend, &self.config.api_key) {
+            (Backend::Anthropic, key) => req.header("x-api-key", key.as_deref().unwrap_or_default()),
+            (Backend::Proxy, Some(key)) => req.header("x-api-key", key).bearer_auth(key),
+            (Backend::Proxy, None) => req.header("x-api-key", "local"),
         }
-        let resp = req.send().await.map_err(|e| {
-            if e.is_connect() {
-                anyhow!(
+    }
+
+    /// One streamed request; returns the assistant content blocks and the stop reason.
+    async fn request(&self, events: &UnboundedSender<AgentEvent>) -> Result<(Vec<Value>, String)> {
+        let direct = self.config.backend == Backend::Anthropic;
+        if direct && self.config.api_key.is_none() {
+            bail!("falta a chave da API da Anthropic: informe-a na tela inicial (Claude → API da Anthropic)");
+        }
+        let service = self.config.service();
+        let mut attempt = 0;
+        let resp = loop {
+            let resp = self.send().send().await.map_err(|e| match self.config.backend {
+                Backend::Proxy if e.is_connect() => anyhow!(
                     "o proxy do Claude Code não está rodando em {} (inicie com `npm start` no PluginClaudeCodeHarness)",
                     self.config.base_url
-                )
-            } else {
-                anyhow!("falha ao chamar o proxy: {e}")
+                ),
+                _ => anyhow!("falha ao chamar {service}: {e}"),
+            })?;
+            let status = resp.status();
+            if status.is_success() {
+                break resp;
             }
-        })?;
-        let status = resp.status();
-        if !status.is_success() {
+            // Overloaded or rate limited: the API asks to come back shortly.
+            if direct && matches!(status.as_u16(), 429 | 500 | 502 | 503 | 504 | 529) && attempt < MAX_RETRIES {
+                let wait = resp
+                    .headers()
+                    .get("retry-after")
+                    .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
+                    .map(Duration::from_secs)
+                    .unwrap_or(Duration::from_secs(2 << attempt))
+                    .min(Duration::from_secs(30));
+                attempt += 1;
+                tokio::time::sleep(wait).await;
+                continue;
+            }
             let text = resp.text().await.unwrap_or_default();
             let message = serde_json::from_str::<Value>(&text)
                 .ok()
                 .and_then(|v| v["error"]["message"].as_str().map(String::from))
                 .unwrap_or(text);
-            bail!("proxy respondeu {status}: {message}");
-        }
+            if direct && status.as_u16() == 401 {
+                bail!("a API da Anthropic recusou a chave (401): {message}");
+            }
+            bail!("{service} respondeu {status}: {message}");
+        };
 
         let mut turn = StreamedTurn::default();
         let mut parser = SseParser::default();
         let mut stream = resp.bytes_stream();
         while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|e| anyhow!("a resposta do proxy foi interrompida: {e}"))?;
+            let chunk = chunk.map_err(|e| anyhow!("a resposta de {service} foi interrompida: {e}"))?;
             for (event, data) in parser.push(&chunk) {
                 if turn.apply(&event, &data, events)? {
                     return Ok(turn.finish());
@@ -292,7 +505,7 @@ impl Agent {
         if turn.stop_reason.is_some() {
             return Ok(turn.finish());
         }
-        bail!("a resposta do proxy terminou antes do fim da mensagem")
+        bail!("a resposta de {service} terminou antes do fim da mensagem")
     }
 }
 
@@ -424,6 +637,8 @@ impl StreamedTurn {
                 Some("text") => !b["text"].as_str().unwrap_or_default().is_empty(),
                 // Thinking is only replayable with its signature.
                 Some("thinking") => b["signature"].as_str().is_some_and(|s| !s.is_empty()),
+                // Encrypted thinking: the API wants it back untouched, like signed thinking.
+                Some("redacted_thinking") => true,
                 Some("tool_use") => true,
                 _ => false,
             })
@@ -481,7 +696,7 @@ fn find_blank_line(buf: &[u8]) -> Option<(usize, usize)> {
     None
 }
 
-pub fn system_prompt(host: &HostInfo) -> String {
+pub fn system_prompt(host: &HostInfo, backend: Backend) -> String {
     format!(
         "You are Claude, working through RemoteClaudeDesk. You run on the user's machine, but every tool you have \
          acts on a REMOTE computer that its owner has allowed you to use:\n\n\
@@ -495,9 +710,19 @@ pub fn system_prompt(host: &HostInfo) -> String {
          Read a file before editing it, and prefer `edit` with an exact snippet over rewriting whole files. Interactive \
          programs (editors, pagers, prompts) cannot be driven through bash; use non-interactive flags. Everything you do \
          is shown live to the remote computer's owner, who can end the session at any time.\n\n\
-         Files under ~/.claude-code-proxy/originals/ are on the user's machine, not the remote one: open them only with \
-         the read tool.\n\n\
+         {results}\n\n\
          Reply in the language the user writes in.{screen}",
+        results = match backend {
+            Backend::Proxy => {
+                "Files under ~/.claude-code-proxy/originals/ are on the user's machine, not the remote one: open them \
+                 only with the read tool."
+            }
+            Backend::Anthropic => {
+                "Tool results over 50,000 characters are cut in the middle, and every result stays in the \
+                 conversation: read large files in parts (offset/limit) and filter command output (grep, Select-String, \
+                 head) instead of printing everything."
+            }
+        },
         screen = if host.screen { SCREEN_PROMPT } else { "" },
         name = host.name,
         id = crate::identity::format_id(&host.id),
@@ -693,6 +918,28 @@ fn file_tool_definitions() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn api_options_follow_what_each_model_accepts() {
+        for model in ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-opus-4-7"] {
+            assert!(adaptive_thinking(model) && effort_supported(model), "{model}");
+        }
+        assert!(!adaptive_thinking("claude-haiku-4-5-20251001") && !effort_supported("claude-haiku-4-5-20251001"));
+        assert!(!adaptive_thinking("claude-opus-4-5-20251101") && effort_supported("claude-opus-4-5-20251101"));
+    }
+
+    #[test]
+    fn saved_key_is_shown_by_its_ends_only() {
+        let settings = ClaudeSettings {
+            backend: Backend::Anthropic,
+            api_key: Some("sk-ant-api03-SECRETSECRET-WXYZ".into()),
+        };
+        assert_eq!(settings.key_hint().as_deref(), Some("sk-ant-…WXYZ"));
+        let json = serde_json::to_string(&settings).unwrap();
+        assert_eq!(serde_json::from_str::<ClaudeSettings>(&json).unwrap(), settings);
+        // An empty or older file means the proxy, as before.
+        assert_eq!(serde_json::from_str::<ClaudeSettings>("{}").unwrap().backend, Backend::Proxy);
+    }
 
     #[test]
     fn sse_parser_handles_split_chunks_and_keepalives() {

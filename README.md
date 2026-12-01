@@ -34,6 +34,20 @@ flowchart TB
    host. O host vê tudo ao vivo no registro de atividade e pode **encerrar a sessão** a qualquer
    momento.
 
+**Proxy ou API da Anthropic.** No cartão "Claude" da tela inicial você escolhe onde o Claude roda:
+
+- **Proxy do Claude Code** (padrão): usa a sua assinatura do Claude. O proxy mantém a sessão do
+  Claude Code com cache e comprime resultados grandes.
+- **API da Anthropic**: chamadas diretas à Messages API, cobradas por token na sua chave (crie uma
+  em console.anthropic.com). A chave fica só neste computador, em `claude.json` na pasta de
+  configuração, com permissão de leitura só do seu usuário. Para gastar menos, o app pede *cache
+  automático* (o histórico já enviado é relido a 10% do preço a cada pedido, enquanto a conversa
+  não fica parada mais de 5 minutos), corta resultados de ferramentas em 50 mil caracteres (~12 mil
+  tokens) e orienta o Claude a ler arquivos em partes. Em sobrecarga (429/529) tenta de novo até 3
+  vezes.
+
+A escolha vale a partir da próxima conexão.
+
 As ferramentas seguem os nomes e formatos do DeepSeek Harness, então a compressão e a deduplicação
 de resultados do proxy funcionam. Quando o proxy comprime um resultado, ele guarda o original em
 `~/.claude-code-proxy/originals/` **na sua máquina**, e um `read` nesse caminho é atendido
@@ -77,7 +91,8 @@ chave de cada host já acessado (`known_hosts.json`); uma chave diferente para o
 ## Requisitos
 
 - Na máquina que controla: o proxy do Claude Code (`PluginClaudeCodeHarness`, `npm start`) em
-  `http://127.0.0.1:8788`, com o `claude` instalado e autenticado.
+  `http://127.0.0.1:8788`, com o `claude` instalado e autenticado, **ou** uma chave da API da
+  Anthropic.
 - Na máquina remota: só o RemoteClaudeDesk aberto.
 - **Permissões**, pedidas ao abrir o app (o que faltar aparece na tela inicial, com o botão que
   resolve): no macOS, Rede Local e as pastas Mesa, Documentos e Transferências; no Windows, a regra
@@ -104,13 +119,16 @@ verificação.
 
 | Variável | Padrão | Uso |
 |---|---|---|
+| `RCD_BACKEND` | o escolhido no app | `proxy` ou `anthropic`; prevalece sobre a escolha no app |
 | `RCD_PROXY_URL` | `http://127.0.0.1:8788` | Proxy do Claude Code |
 | `RCD_PROXY_TOKEN` | nenhum | Chave, se o proxy definir `CLAUDE_PROXY_TOKEN` |
+| `ANTHROPIC_API_KEY` | nenhum | Chave da API, quando nenhuma foi salva no app |
+| `ANTHROPIC_BASE_URL` | `https://api.anthropic.com` | Endereço da API |
 | `RCD_MODEL` | `claude-opus-5-5` | Modelo inicial (também trocável na barra de status) |
 | `RCD_EFFORT` | `high` | Esforço inicial: `low` a `max` |
 | `RCD_PORT` | `47800` | Porta UDP do app (se estiver ocupada, usa qualquer uma livre) |
 | `RCD_ROOT` | pasta do usuário | Diretório de trabalho do host |
-| `RCD_CONFIG_DIR` | pasta de configuração do sistema | Onde fica o ID (`identity.json`) |
+| `RCD_CONFIG_DIR` | pasta de configuração do sistema | Onde ficam o ID (`identity.json`) e a escolha do Claude (`claude.json`) |
 | `RCD_NO_UPDATE` | — | Desliga a atualização automática |
 
 ## Desenvolvimento

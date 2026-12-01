@@ -13,6 +13,7 @@ use crate::selectable_text::{selection_key, SelectableText};
 use crate::theme::{self, color};
 use crate::ui::{action_button, badge, icon_button, pulse_dot, spinner, tooltip, ButtonVariant};
 use crate::workspace::{button, header_button, ConnectState, Workspace, EFFORTS, MODELS};
+use rcd_core::agent::Backend;
 
 impl Workspace {
     pub fn copy_id(&mut self, cx: &mut Context<Self>) {
@@ -69,7 +70,7 @@ impl Workspace {
                                     .when(narrow, |d| d.w_full())
                                     .child(self.render_connect_form(window, cx))
                                     .when(!self.recent_hosts.is_empty(), |d| d.child(self.render_recent_hosts(cx)))
-                                    .child(self.render_proxy_card(cx)),
+                                    .child(self.render_claude_card(window, cx)),
                             ),
                     ),
             ),
@@ -525,14 +526,37 @@ impl Workspace {
             )
     }
 
-    fn render_proxy_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let (dot_color, status_text) = match self.proxy_online {
-            Some(true) => (theme::GREEN, "Proxy do Claude Code online"),
-            Some(false) => (theme::RED, "Proxy do Claude Code indisponível"),
-            None => (theme::YELLOW, "Verificando proxy local…"),
+    /// Where Claude runs: the local Claude Code proxy (subscription) or the Anthropic API
+    /// (per-token billing on the user's key), and whether it answers.
+    fn render_claude_card(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let config = self.claude_config();
+        let api = config.backend == Backend::Anthropic;
+        let has_key = config.api_key.is_some();
+        let (dot_color, status_text) = match (api, has_key, self.claude_online) {
+            (true, false, _) => (theme::YELLOW, "API da Anthropic: falta a chave"),
+            (_, _, None) => (
+                theme::YELLOW,
+                if api {
+                    "Verificando a chave…"
+                } else {
+                    "Verificando proxy local…"
+                },
+            ),
+            (false, _, Some(true)) => (theme::GREEN, "Proxy do Claude Code online"),
+            (false, _, Some(false)) => (theme::RED, "Proxy do Claude Code indisponível"),
+            (true, _, Some(true)) => (theme::GREEN, "API da Anthropic: chave aceita"),
+            (true, _, Some(false)) => (theme::RED, "API da Anthropic: chave recusada ou sem conexão"),
+        };
+        // `RCD_BACKEND` in the environment wins over the buttons.
+        let forced = config.backend != self.claude.backend;
+        let choice = |id: &'static str, label: &'static str, backend: Backend, cx: &mut Context<Self>| {
+            let on = config.backend == backend;
+            action_button(id, None, label, if on { ButtonVariant::Primary } else { ButtonVariant::Secondary })
+                .flex_1()
+                .on_click(cx.listener(move |this, _, _, cx| this.set_backend(backend, cx)))
         };
         card()
-            .gap(px(8.))
+            .gap(px(10.))
             .py(px(14.))
             .child(
                 div()
@@ -555,11 +579,22 @@ impl Workspace {
                             ),
                     )
                     .child(
-                        icon_button("recheck-proxy", Icon::Refresh, false)
-                            .tooltip(tooltip("Testar conexão com o proxy novamente"))
-                            .on_click(cx.listener(|this, _, _, cx| this.check_proxy_status(cx))),
+                        icon_button("recheck-claude", Icon::Refresh, false)
+                            .tooltip(tooltip(if api { "Testar a chave novamente" } else { "Testar conexão com o proxy novamente" }))
+                            .on_click(cx.listener(|this, _, _, cx| this.check_claude_status(cx))),
                     ),
             )
+            .child(
+                div()
+                    .flex()
+                    .gap(px(6.))
+                    .child(choice("backend-proxy", "Proxy do Claude Code", Backend::Proxy, cx))
+                    .child(choice("backend-api", "API da Anthropic", Backend::Anthropic, cx)),
+            )
+            .when(forced, |d| {
+                d.child(hint("Escolhido pela variável de ambiente RCD_BACKEND, que prevalece sobre estes botões."))
+            })
+            .when(api, |d| d.child(self.render_api_key(window, cx)))
             .child(
                 div()
                     .flex()
@@ -568,19 +603,97 @@ impl Workspace {
                     .gap(px(10.))
                     .text_size(px(12.))
                     .text_color(color(theme::MUTED))
-                    .child(div().font_family(theme::code_family()).child(self.proxy_url.clone()))
+                    .child(div().font_family(theme::code_family()).child(config.base_url.clone()))
                     .child("·")
                     .child(format!("{} ({})", MODELS[self.model_ix], EFFORTS[self.effort_ix])),
             )
-            .when(self.proxy_online == Some(false), |d| {
+            .child(hint(if api {
+                "Cobrado por token na sua conta da Anthropic. O histórico vai com cache automático (relido a 10% do preço) e resultados grandes são cortados em ~12 mil tokens."
+            } else {
+                "Usa a sua assinatura do Claude pelo Claude Code; o proxy comprime resultados grandes."
+            }))
+            .when(!api && self.claude_online == Some(false), |d| {
                 d.child(
                     div()
                         .text_size(px(12.))
                         .line_height(px(17.))
                         .text_color(color(theme::DIM))
-                        .child("Para controlar outro computador, inicie o proxy local (PluginClaudeCodeHarness, `npm start`). Para apenas receber acesso, o proxy não é necessário."),
+                        .child("Para controlar outro computador, inicie o proxy local (PluginClaudeCodeHarness, `npm start`) ou use a API da Anthropic. Para apenas receber acesso, nenhum dos dois é necessário."),
                 )
             })
+    }
+
+    /// The saved key (only its ends), or the masked field to enter one.
+    fn render_api_key(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        if let (Some(hint_text), false) = (self.claude.key_hint(), self.editing_api_key) {
+            return div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(theme::UI_TEXT)
+                        .text_color(color(theme::TEXT))
+                        .child("Chave salva: ")
+                        .child(div().font_family(theme::code_family()).child(hint_text)),
+                )
+                .child(
+                    button("api-key-change", "Trocar", false)
+                        .on_click(cx.listener(|this, _, window, cx| this.edit_api_key(true, window, cx))),
+                )
+                .child(button("api-key-remove", "Remover", false).on_click(cx.listener(|this, _, _, cx| this.remove_api_key(cx))))
+                .into_any_element();
+        }
+        let focused = self.api_key_field.focus_handle(cx).is_focused(window);
+        let typed = !self.api_key_field.read(cx).text().trim().is_empty();
+        let env_key = self.claude.api_key.is_none() && self.claude_config().api_key.is_some();
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .id("api-key-input")
+                            .flex()
+                            .items_center()
+                            .flex_1()
+                            .min_w_0()
+                            .h(px(32.))
+                            .px(px(10.))
+                            .rounded(px(6.))
+                            .bg(color(theme::BG))
+                            .border_1()
+                            .border_color(color(if focused { theme::FOCUS_BORDER } else { theme::BORDER }))
+                            .cursor_text()
+                            .text_size(theme::UI_TEXT)
+                            .on_click(cx.listener(|this, _, window, cx| this.api_key_field.update(cx, |f, _| f.focus(window))))
+                            .child(self.api_key_field.clone()),
+                    )
+                    .child(
+                        button("api-key-save", "Salvar", typed)
+                            .when(!typed, |b| b.opacity(0.5).cursor_default())
+                            .on_click(cx.listener(|this, _, _, cx| this.save_api_key(cx))),
+                    )
+                    .when(self.editing_api_key, |d| {
+                        d.child(
+                            button("api-key-cancel", "Cancelar", false)
+                                .on_click(cx.listener(|this, _, window, cx| this.edit_api_key(false, window, cx))),
+                        )
+                    }),
+            )
+            .child(hint(if env_key {
+                "Usando ANTHROPIC_API_KEY do ambiente. Uma chave salva aqui passa a valer no lugar dela."
+            } else {
+                "Crie uma chave em console.anthropic.com. Ela fica só neste computador, num arquivo que só o seu usuário lê."
+            }))
+            .into_any_element()
     }
 
     fn render_activity(&self, cx: &mut Context<Self>) -> impl IntoElement {

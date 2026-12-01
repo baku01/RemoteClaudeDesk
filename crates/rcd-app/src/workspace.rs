@@ -9,7 +9,7 @@ use gpui::{
     actions, div, prelude::*, px, Animation, AnimationExt as _, AsyncWindowContext, ClipboardItem, Context, CursorStyle, Entity,
     FocusHandle, Focusable, FontWeight, MouseButton, MouseMoveEvent, Pixels, SharedString, Subscription, Task, WeakEntity, Window,
 };
-use rcd_core::agent::{self, Agent, AgentConfig, AgentEvent};
+use rcd_core::agent::{self, Agent, AgentConfig, AgentEvent, Backend, ClaudeSettings};
 use rcd_core::controller::{self, ConnectStatus, RemoteSession, SessionEvent};
 use rcd_core::host::{self, Activity, ConnectionRequest, HostConfig, HostEvent, HostHandle};
 use rcd_core::identity::{self, recent_hosts, Identity};
@@ -126,7 +126,15 @@ pub struct Workspace {
     pub host_log: Vec<Activity>,
     pub host_error: Option<String>,
     pub recent_hosts: Vec<recent_hosts::RecentHost>,
-    pub proxy_online: Option<bool>,
+    /// Where Claude runs (proxy or API) and the API key, as saved in `claude.json`.
+    pub claude: ClaudeSettings,
+    /// Whether that service answered the last check; `None` while checking.
+    pub claude_online: Option<bool>,
+    /// Ignores a check that finishes after the settings changed.
+    claude_check: u64,
+    pub api_key_field: Entity<TextField>,
+    /// The key field is open although a key is saved ("Trocar").
+    pub editing_api_key: bool,
 
     pub id_field: Entity<TextField>,
     pub composer: Entity<TextField>,
@@ -137,7 +145,6 @@ pub struct Workspace {
     pub connect: ConnectState,
     pub model_ix: usize,
     pub effort_ix: usize,
-    pub proxy_url: String,
     pub id_copied: bool,
     pub _id_copied_reset: Option<Task<()>>,
     pub title_bar_pressed: bool,
@@ -171,6 +178,7 @@ impl Workspace {
         let id_field = cx.new(|cx| TextField::new("000 000 000", false, cx).mono());
         let composer = cx.new(|cx| TextField::new("Peça algo ao Claude na máquina remota…", true, cx));
         let tree_filter = cx.new(|cx| TextField::new("Filtrar arquivos…", false, cx));
+        let api_key_field = cx.new(|cx| TextField::new("sk-ant-…", false, cx).mono().masked());
         let selection = cx.new(TextSelection::new);
         let (find, find_sub) = FindState::new(window, cx);
 
@@ -191,6 +199,11 @@ impl Workspace {
                     cx.notify();
                 }
             }),
+            cx.subscribe_in(&api_key_field, window, |this, _, ev, _, cx| match ev {
+                TextFieldEvent::Submit => this.save_api_key(cx),
+                TextFieldEvent::Changed => cx.notify(),
+                _ => {}
+            }),
             cx.subscribe_in(&tree_filter, window, |_, _, ev, _, cx| {
                 if matches!(ev, TextFieldEvent::Changed) {
                     cx.notify();
@@ -200,7 +213,8 @@ impl Workspace {
 
         let identity = identity::load_or_create().unwrap_or_else(|_| Identity::generate());
         let my_id = identity.id.clone();
-        let config = AgentConfig::from_env();
+        let claude = ClaudeSettings::load();
+        let config = AgentConfig::from_settings(&claude);
         let model_ix = MODELS.iter().position(|m| *m == config.model).unwrap_or(0);
         let effort_ix = config
             .effort
@@ -225,7 +239,11 @@ impl Workspace {
             host_log: Vec::new(),
             host_error: None,
             recent_hosts,
-            proxy_online: None,
+            claude,
+            claude_online: None,
+            claude_check: 0,
+            api_key_field,
+            editing_api_key: false,
             id_field,
             composer,
             tree_filter,
@@ -235,7 +253,6 @@ impl Workspace {
             connect: ConnectState::Idle { error: None },
             model_ix,
             effort_ix,
-            proxy_url: config.base_url.clone(),
             id_copied: false,
             _id_copied_reset: None,
             title_bar_pressed: false,
@@ -258,7 +275,7 @@ impl Workspace {
         };
         this.start_host(window, cx);
         this.check_permissions(None, cx);
-        this.check_proxy_status(cx);
+        this.check_claude_status(cx);
         this.start_update_checks(cx);
         this.id_field.update(cx, |f, _| f.focus(window));
         this
@@ -321,19 +338,72 @@ impl Workspace {
     // ---------------------------------------------------------------------------------------
     // Proxy check, permissions & self-update
 
-    pub fn check_proxy_status(&mut self, cx: &mut Context<Self>) {
-        self.proxy_online = None;
-        let url = self.proxy_url.clone();
-        let check = self.rt.spawn(async move { agent::check_proxy(&url).await });
+    /// The settings in effect: the saved ones, with environment overrides (`RCD_BACKEND`...).
+    pub fn claude_config(&self) -> AgentConfig {
+        AgentConfig::from_settings(&self.claude)
+    }
+
+    /// Checks the proxy, or the API key against the API (free: it lists models).
+    pub fn check_claude_status(&mut self, cx: &mut Context<Self>) {
+        self.claude_online = None;
+        self.claude_check += 1;
+        let seq = self.claude_check;
+        let config = self.claude_config();
+        let check = self.rt.spawn(async move { agent::check(&config).await });
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             let ok = check.await.unwrap_or(false);
             let _ = this.update(cx, |this, cx| {
-                this.proxy_online = Some(ok);
-                cx.notify();
+                if this.claude_check == seq {
+                    this.claude_online = Some(ok);
+                    cx.notify();
+                }
             });
         })
         .detach();
         cx.notify();
+    }
+
+    /// Applies to the next connection; a session keeps the service it started with.
+    pub fn set_backend(&mut self, backend: Backend, cx: &mut Context<Self>) {
+        if self.claude.backend == backend {
+            return;
+        }
+        self.claude.backend = backend;
+        self.editing_api_key = false;
+        self.save_claude_settings(cx);
+    }
+
+    pub fn save_api_key(&mut self, cx: &mut Context<Self>) {
+        let key = self.api_key_field.read(cx).text().trim().to_string();
+        if key.is_empty() {
+            return;
+        }
+        self.claude.api_key = Some(key);
+        self.editing_api_key = false;
+        self.api_key_field.update(cx, |f, cx| f.set_text("", cx));
+        self.save_claude_settings(cx);
+    }
+
+    pub fn remove_api_key(&mut self, cx: &mut Context<Self>) {
+        self.claude.api_key = None;
+        self.editing_api_key = false;
+        self.save_claude_settings(cx);
+    }
+
+    pub fn edit_api_key(&mut self, editing: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.editing_api_key = editing;
+        self.api_key_field.update(cx, |f, cx| f.set_text("", cx));
+        if editing {
+            self.api_key_field.update(cx, |f, _| f.focus(window));
+        }
+        cx.notify();
+    }
+
+    fn save_claude_settings(&mut self, cx: &mut Context<Self>) {
+        if let Err(e) = self.claude.save() {
+            self.show_toast(format!("Não foi possível salvar: {e:#}"), theme::RED, cx);
+        }
+        self.check_claude_status(cx);
     }
 
     pub fn check_permissions(&mut self, action: Option<rcd_core::permissions::Action>, cx: &mut Context<Self>) {
@@ -717,7 +787,7 @@ impl Workspace {
             }
         });
         let (agent_tx, agent_rx) = mpsc::unbounded_channel();
-        let mut config = AgentConfig::from_env();
+        let mut config = self.claude_config();
         config.model = MODELS[self.model_ix].into();
         config.effort = Some(EFFORTS[self.effort_ix].into());
         self.rt.spawn(agent_loop(Agent::new(config, &info), session.clone(), agent_rx, tx));
@@ -742,7 +812,7 @@ impl Workspace {
         self.find.open = false;
         self.find.matches.clear();
         self.load_dir(root, cx);
-        self.check_proxy_status(cx);
+        self.check_claude_status(cx);
         self.composer.update(cx, |f, _| f.focus(window));
     }
 

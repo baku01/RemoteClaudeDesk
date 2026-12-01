@@ -241,17 +241,30 @@ impl Workspace {
     }
 
     fn render_proxy_status(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let (dot, label) = match self.proxy_online {
-            Some(true) => (theme::GREEN, "Proxy"),
-            Some(false) => (theme::RED, "Proxy offline"),
-            None => (theme::YELLOW, "Proxy…"),
+        let config = self.claude_config();
+        let api = config.backend == rcd_core::agent::Backend::Anthropic;
+        let (dot, label) = match (api, self.claude_online) {
+            (false, Some(true)) => (theme::GREEN, "Proxy"),
+            (false, Some(false)) => (theme::RED, "Proxy offline"),
+            (false, None) => (theme::YELLOW, "Proxy…"),
+            (true, _) if config.api_key.is_none() => (theme::YELLOW, "API sem chave"),
+            (true, Some(true)) => (theme::GREEN, "API"),
+            (true, Some(false)) => (theme::RED, "API indisponível"),
+            (true, None) => (theme::YELLOW, "API…"),
         };
-        let tip = format!("Proxy do Claude Code em {}. Clique para testar novamente.", self.proxy_url);
+        let tip = if api {
+            format!(
+                "API da Anthropic em {} (cobrança por token). Clique para testar a chave.",
+                config.base_url
+            )
+        } else {
+            format!("Proxy do Claude Code em {}. Clique para testar novamente.", config.base_url)
+        };
         status_item("proxy-status", false)
             .tooltip(tooltip(tip))
             .child(div().size(px(7.)).rounded_full().bg(color(dot)))
             .child(label)
-            .on_click(cx.listener(|this, _, _, cx| this.check_proxy_status(cx)))
+            .on_click(cx.listener(|this, _, _, cx| this.check_claude_status(cx)))
     }
 
     /// Whether others can reach this computer by its ID, and how. Hover explains.
