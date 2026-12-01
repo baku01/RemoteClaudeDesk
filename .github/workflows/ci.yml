@@ -143,8 +143,22 @@ jobs:
       - name: Build
         run: cargo build --release --locked -p rcd-app --target ${{ matrix.target }}
 
+      # Signs the .app with the release certificate (see scripts/package.sh).
+      - name: Install rcodesign
+        if: runner.os == 'macOS'
+        run: |
+          v=0.29.0
+          cd "$RUNNER_TEMP"
+          curl -fsSL -o rcodesign.tar.gz \
+            "https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign%2F$v/apple-codesign-$v-macos-universal.tar.gz"
+          echo "d98372d5524226ccf9dc0eda03d4e4f5826182dabb2fc3f2bd303ed9113a748d  rcodesign.tar.gz" | shasum -a 256 -c -
+          tar xzf rcodesign.tar.gz
+          echo "RCODESIGN=$RUNNER_TEMP/apple-codesign-$v-macos-universal/rcodesign" >> "$GITHUB_ENV"
+
       - name: Package
         shell: bash
+        env:
+          MACOS_SIGNING_KEY: ${{ secrets.MACOS_SIGNING_KEY }}
         run: scripts/package.sh "${{ matrix.target }}" "${{ matrix.label }}" "$RCD_VERSION"
 
       - uses: actions/upload-artifact@v4

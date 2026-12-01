@@ -164,7 +164,8 @@ mod macos {
             issues.push(Issue {
                 title: format!("Controle da tela (opcional): falta {}", missing.join(" e ")),
                 detail: "Só é preciso se você for deixar o Claude ver a tela e usar o mouse e o teclado deste Mac. \
-                         Depois de ativar em Privacidade e Segurança, reabra o app."
+                         Se já aparece ativado em Privacidade e Segurança, é de uma versão anterior do app: clique em \
+                         Permitir, ative de novo e reabra o app."
                     .into(),
                 action: Some(Action::AllowScreenControl),
             });
@@ -189,7 +190,15 @@ mod macos {
         unsafe { AXIsProcessTrusted() }
     }
 
+    /// `CFBundleIdentifier` in packaging/macos/Info.plist.
+    const BUNDLE_ID: &str = "dev.remoteclaudedesk.app";
+
     /// macOS shows each prompt (and lists the app in Settings) only when asked this way.
+    ///
+    /// A permission given to a build with another signature (every ad-hoc build is one) still
+    /// shows as on in Settings but no longer applies, and macOS neither asks again nor lets the
+    /// app in. So a missing permission is first reset: the stale entry goes away and the
+    /// prompt lists this build.
     pub fn request_screen_control() -> std::io::Result<()> {
         use core_foundation::base::TCFType as _;
         use core_foundation::boolean::CFBoolean;
@@ -197,14 +206,22 @@ mod macos {
         use core_foundation::string::CFString;
 
         if !accessibility_allowed() {
+            reset("Accessibility");
             let key = unsafe { CFString::wrap_under_get_rule(kAXTrustedCheckOptionPrompt) };
             let options = CFDictionary::from_CFType_pairs(&[(key, CFBoolean::true_value())]);
             unsafe { AXIsProcessTrustedWithOptions(options.as_concrete_TypeRef()) };
         }
         if !unsafe { CGPreflightScreenCaptureAccess() } {
+            reset("ScreenCapture");
             unsafe { CGRequestScreenCaptureAccess() };
         }
         Ok(())
+    }
+
+    /// Forgets this app's answer for one privacy `service`. Best effort: without an entry,
+    /// or if `tccutil` fails, the prompt below still runs.
+    fn reset(service: &str) {
+        let _ = std::process::Command::new("tccutil").args(["reset", service, BUNDLE_ID]).output();
     }
 
     fn folders() -> Vec<(&'static str, std::path::PathBuf)> {

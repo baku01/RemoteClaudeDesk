@@ -147,7 +147,8 @@ chave de cada host já acessado (`known_hosts.json`); uma chave diferente para o
 Baixe o `.zip` da sua plataforma em [Releases](../../releases/latest).
 
 - **macOS:** descompacte e mova `RemoteClaudeDesk.app` para Aplicativos. Na primeira vez, abra com
-  clique direito → Abrir: o app tem assinatura ad hoc, não é notarizado pela Apple.
+  clique direito → Abrir: o app é assinado com um certificado próprio do projeto
+  (`packaging/macos/release-cert.pem`), não é notarizado pela Apple.
 - **Windows:** descompacte e rode `RemoteClaudeDesk.exe`. O SmartScreen pode pedir "Executar assim
   mesmo".
 
@@ -156,6 +157,15 @@ Quando há versão nova, aparece **Atualizar para vX** na barra de status. O app
 da plataforma, confere o SHA-256 publicado na release e o troca pelo atual. A nova versão entra ao
 clicar em **Reiniciar**. Builds de desenvolvimento não se atualizam, e `RCD_NO_UPDATE=1` desliga a
 verificação.
+
+No macOS o app troca o `.app` inteiro, que vem assinado com o certificado do projeto. O macOS liga
+Acessibilidade e Gravação de Tela a essa assinatura, então as permissões continuam valendo depois
+de cada atualização. Apps atualizados até a v0.1.7 trocavam só o executável e eram assinados de
+novo, em modo ad hoc, nesta máquina. Nesses, aparece **Reinstalar vX** uma vez; depois disso,
+clique em **Permitir** no cartão de permissões, ative de novo e reabra o app.
+
+A chave privada do certificado fica no secret `MACOS_SIGNING_KEY` do repositório. Sem ela, o CI
+recusa publicar uma release para macOS.
 
 ## Configuração (variáveis de ambiente)
 

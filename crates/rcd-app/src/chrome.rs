@@ -371,6 +371,12 @@ impl Workspace {
         };
         match &self.update {
             UpdateState::None => div().into_any_element(),
+            UpdateState::Available(r) if r.reinstall => item(format!("Reinstalar v{}", r.version), theme::ACCENT)
+                .tooltip(tooltip(
+                    "Instala o app inteiro, com a assinatura da release: assim o macOS mantém as permissões de tela nas próximas atualizações",
+                ))
+                .on_click(cx.listener(|this, _, _, cx| this.install_update(cx)))
+                .into_any_element(),
             UpdateState::Available(r) => item(format!("Atualizar para v{}", r.version), theme::ACCENT)
                 .tooltip(tooltip("Baixar e instalar a nova versão"))
                 .on_click(cx.listener(|this, _, _, cx| this.install_update(cx)))

@@ -6,9 +6,10 @@
 //!    after an in-place self-update.
 //! 2. When running from a `.app` bundle, keeps `Contents/Resources/AppIcon.icns`,
 //!    `Contents/PkgInfo`, and `Contents/Info.plist` synced with the running binary (fixing
-//!    in-place self-updates), re-signs ad-hoc so `Info.plist` stays bound, and triggers
-//!    LaunchServices (`lsregister -f`) + Spotlight (`mdimport`) so the app always appears
-//!    in Spotlight search.
+//!    executables swapped in by updaters before the `.app` was installed whole), re-signs
+//!    ad-hoc so `Info.plist` stays bound, and triggers LaunchServices (`lsregister -f`) +
+//!    Spotlight (`mdimport`) so the app always appears in Spotlight search. A bundle signed
+//!    by a release is left as it is.
 
 pub fn init() {
     #[cfg(target_os = "macos")]
@@ -84,16 +85,22 @@ mod macos {
     /// registered with LaunchServices and Spotlight. Runs on a background thread.
     pub fn sync_bundle_and_spotlight() {
         std::thread::spawn(|| {
-            let Ok(exe) = std::env::current_exe() else { return };
-            let Some(bundle) = enclosing_app_bundle(&exe) else {
+            // None for a read-only translocated copy, which is never mutated.
+            let Some(bundle) = rcd_core::update::macos::app_bundle() else {
                 return;
             };
-            // Never mutate a read-only translocated copy.
-            if bundle.to_string_lossy().contains("/AppTranslocation/") {
+            let version = rcd_core::update::CURRENT_VERSION;
+            // Installed whole from a release: its icon and Info.plist are already current, and
+            // part of a signature that macOS ties the screen permissions to. Changing anything
+            // and re-signing ad hoc would make it a different app to them.
+            if rcd_core::update::macos::release_signed(&bundle) {
+                if should_reindex(version, &bundle) {
+                    register_and_index(&bundle);
+                    record_indexed(version, &bundle);
+                }
                 return;
             }
 
-            let version = rcd_core::update::CURRENT_VERSION;
             let contents = bundle.join("Contents");
             let resources = contents.join("Resources");
             let icns_path = resources.join("AppIcon.icns");
@@ -129,20 +136,6 @@ mod macos {
                 record_indexed(version, &bundle);
             }
         });
-    }
-
-    fn enclosing_app_bundle(exe: &Path) -> Option<PathBuf> {
-        // Expect: <Name>.app/Contents/MacOS/<exe>
-        let macos_dir = exe.parent()?;
-        if macos_dir.file_name()?.to_str()? != "MacOS" {
-            return None;
-        }
-        let contents_dir = macos_dir.parent()?;
-        if contents_dir.file_name()?.to_str()? != "Contents" {
-            return None;
-        }
-        let bundle = contents_dir.parent()?;
-        (bundle.extension()?.to_str()? == "app").then(|| bundle.to_path_buf())
     }
 
     fn stamp_path() -> Option<PathBuf> {
