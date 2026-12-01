@@ -564,13 +564,16 @@ fn render_item(ix: usize, item: &ThreadItem, ws: &WeakEntity<Workspace>, selecti
         } => render_thinking_block(ix, text, *finished, *collapsed, *started_at, *duration, ws, selection),
         ThreadItem::Assistant(text) => render_assistant_message(ix, text, ws, selection),
         ThreadItem::Notice { text, error } => render_notice(ix, text, *error, selection),
+        // Right-aligned and as wide as its text, but never wider than the thread: in a narrow
+        // pane the text wraps instead of running off the left edge.
         ThreadItem::Usage(text) => div()
             .flex()
             .justify_end()
             .child(
                 div()
+                    .min_w_0()
                     .flex()
-                    .items_center()
+                    .items_start()
                     .gap(px(5.))
                     .px(px(8.))
                     .py(px(3.))
@@ -581,8 +584,20 @@ fn render_item(ix: usize, item: &ThreadItem, ws: &WeakEntity<Workspace>, selecti
                     .text_size(px(11.))
                     .line_height(px(15.))
                     .text_color(color(theme::MUTED))
-                    .child(icon(Icon::Sparkle, color(theme::DIM)).size(px(10.)))
-                    .child(SelectableText::new(selection_key(("usage", ix)), text.clone(), selection.clone())),
+                    .child(
+                        // As tall as the first line, so the icon stays beside it when the text wraps.
+                        div()
+                            .flex_none()
+                            .h(px(15.))
+                            .flex()
+                            .items_center()
+                            .child(icon(Icon::Sparkle, color(theme::DIM)).size(px(10.))),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .child(SelectableText::new(selection_key(("usage", ix)), text.clone(), selection.clone())),
+                    ),
             )
             .into_any_element(),
         ThreadItem::Tool {
