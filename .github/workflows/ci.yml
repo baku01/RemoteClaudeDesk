@@ -97,6 +97,12 @@ jobs:
             echo "::notice::[skip release] in the commit subject: no release"
             exit 0
           fi
+          # Already released (a manual run, then the push event that GitHub delivered late).
+          released=$(git tag --list 'v*' --points-at "$GITHUB_SHA" | head -1)
+          if [ -n "$released" ]; then
+            echo "::notice::$GITHUB_SHA is already released as $released: no release"
+            exit 0
+          fi
           version=$(scripts/next-version.sh "$BUMP")
           if git rev-parse -q --verify "refs/tags/v$version" >/dev/null; then
             echo "::error::tag v$version already exists"
