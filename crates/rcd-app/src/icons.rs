@@ -49,6 +49,8 @@ pub enum Icon {
     Image,
     History,
     ChevronLeft,
+    Download,
+    Upload,
 }
 
 const HEAD: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="black" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round">"#;
@@ -98,6 +100,8 @@ impl Icon {
             Icon::Image => "image",
             Icon::History => "history",
             Icon::ChevronLeft => "chevron-left",
+            Icon::Download => "download",
+            Icon::Upload => "upload",
         }
     }
 
@@ -171,6 +175,9 @@ impl Icon {
             }
             // A clock with a counter-clockwise arrow: earlier conversations.
             Icon::ChevronLeft => r#"<path d="M9.8 3.8L5.6 8l4.2 4.2"/>"#,
+            // An arrow into a tray, and out of it.
+            Icon::Download => r#"<path d="M8 2.4v7.4M4.9 6.9L8 10l3.1-3.1M2.6 10.4v1.8c0 .8.6 1.4 1.4 1.4h8c.8 0 1.4-.6 1.4-1.4v-1.8"/>"#,
+            Icon::Upload => r#"<path d="M8 10V2.6M4.9 5.5L8 2.4l3.1 3.1M2.6 10.4v1.8c0 .8.6 1.4 1.4 1.4h8c.8 0 1.4-.6 1.4-1.4v-1.8"/>"#,
             Icon::History => r#"<path d="M2.6 8a5.4 5.4 0 1 0 1.6-3.8"/><path d="M2.4 2.6v2.2h2.2"/><path d="M8 5.2v3l2.1 1.3"/>"#,
         }
     }
@@ -184,7 +191,7 @@ impl Icon {
     }
 }
 
-const ALL: [Icon; 42] = [
+const ALL: [Icon; 44] = [
     Icon::Logo,
     Icon::Folder,
     Icon::FolderOpen,
@@ -227,6 +234,8 @@ const ALL: [Icon; 42] = [
     Icon::Image,
     Icon::History,
     Icon::ChevronLeft,
+    Icon::Download,
+    Icon::Upload,
 ];
 
 pub struct Assets;

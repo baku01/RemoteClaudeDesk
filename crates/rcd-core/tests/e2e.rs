@@ -5,12 +5,14 @@
 use std::sync::Mutex;
 use std::time::Duration;
 
+use rcd_core::access::Access;
 use rcd_core::agent::{Agent, AgentConfig, AgentEvent, Backend};
 use rcd_core::controller::{self, ConnectStatus, RemoteSession, SessionEvent};
 use rcd_core::host::{self, HostConfig, HostEvent};
 use rcd_core::identity::{self, Identity};
 use rcd_core::net::{self, rendezvous::Rendezvous, DhtMode, NetConfig, Node};
 use rcd_core::protocol::{HostInfo, Op};
+use rcd_core::transfer::{self, Progress};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
@@ -201,6 +203,83 @@ async fn a_different_key_for_a_known_id_is_refused() {
     );
 }
 
+/// Files both ways, each on a stream of its own: a folder (with an empty folder inside) and a
+/// file up, then back down under names not taken yet; refusals and missing files are errors.
+async fn exercise_transfers(session: &RemoteSession, info: &HostInfo, dir: &std::path::Path) {
+    let no_parts = |root: &std::path::Path| {
+        let left: Vec<_> = transfer::walk(root)
+            .unwrap()
+            .files
+            .into_iter()
+            .filter(|f| f.path.ends_with(".rcd-part"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+    };
+    let local = tempfile::tempdir().unwrap();
+    let folder = local.path().join("pacote");
+    std::fs::create_dir_all(folder.join("sub").join("vazia")).unwrap();
+    let data: Vec<u8> = (0..700_000u32).map(|i| (i % 251) as u8).collect();
+    std::fs::write(folder.join("sub").join("dados.bin"), &data).unwrap();
+    std::fs::write(local.path().join("nota.txt"), "olá").unwrap();
+
+    let progress = Progress::default();
+    let sent = step(
+        "upload",
+        transfer::upload(session, &[folder.clone(), local.path().join("nota.txt")], &info.root, &progress),
+    )
+    .await
+    .unwrap();
+    assert_eq!(sent, 2);
+    assert_eq!(progress.fraction(), 1.0);
+    assert_eq!(std::fs::read(dir.join("pacote").join("sub").join("dados.bin")).unwrap(), data);
+    assert!(dir.join("pacote").join("sub").join("vazia").is_dir());
+    assert_eq!(std::fs::read_to_string(dir.join("nota.txt")).unwrap(), "olá");
+    no_parts(dir);
+
+    let back = tempfile::tempdir().unwrap();
+    let progress = Progress::default();
+    let got = step(
+        "download a folder",
+        transfer::download(session, &format!("{}/pacote", info.root), back.path(), &progress),
+    )
+    .await
+    .unwrap();
+    assert_eq!(got, back.path().join("pacote"));
+    assert_eq!(std::fs::read(got.join("sub").join("dados.bin")).unwrap(), data);
+    assert!(got.join("sub").join("vazia").is_dir());
+    assert_eq!(progress.fraction(), 1.0);
+    // A relative path is the session folder's; the second copy gets a new name.
+    for expected in ["nota.txt", "nota (1).txt"] {
+        let got = step(
+            "download a file",
+            transfer::download(session, "nota.txt", back.path(), &Progress::default()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(got, back.path().join(expected));
+        assert_eq!(std::fs::read_to_string(&got).unwrap(), "olá");
+    }
+    no_parts(back.path());
+
+    // Read-only: the host refuses before any byte is sent.
+    session.set_access(Access::ReadOnly);
+    let refused = step(
+        "upload refused",
+        transfer::upload(session, &[local.path().join("nota.txt")], "outra", &Progress::default()),
+    )
+    .await;
+    assert!(format!("{:#}", refused.unwrap_err()).contains(Access::ReadOnly.label()));
+    assert!(!dir.join("outra").exists());
+    session.set_access(Access::default());
+
+    let missing = step(
+        "download a missing file",
+        transfer::download(session, "nao-existe.txt", back.path(), &Progress::default()),
+    )
+    .await;
+    assert!(missing.is_err());
+}
+
 async fn exercise_session(
     pair: Pair,
     dir: &std::path::Path,
@@ -238,6 +317,8 @@ async fn exercise_session(
     .await
     .unwrap();
     assert_eq!(b.output.trim(), "oi");
+
+    exercise_transfers(&session, &info, dir).await;
 
     // Interactive terminal: type a command, see its output.
     session.pty_open(80, 24);

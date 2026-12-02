@@ -96,6 +96,8 @@ pub struct Remote {
     pub conversation_usage: Usage,
     /// The saved conversation this one is (see `history`), once its first turn ended.
     pub session_id: Option<String>,
+    /// Downloads and uploads from the file tree (see `transfers`); they stop with the session.
+    pub transfers: Vec<crate::transfers::TransferView>,
 }
 
 enum AgentCommand {
@@ -198,6 +200,10 @@ pub struct Workspace {
     /// Images attached to the next prompt.
     pub attachments: Vec<crate::sessions::Attachment>,
     pub attaching: usize,
+
+    // File transfers (see `transfers`)
+    pub transfer_seq: u64,
+    pub transfer_ticking: bool,
 
     _update_checks: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
@@ -308,6 +314,8 @@ impl Workspace {
             resume_after_connect: None,
             attachments: Vec::new(),
             attaching: 0,
+            transfer_seq: 0,
+            transfer_ticking: false,
             _update_checks: None,
             _subscriptions: subscriptions,
         };
@@ -863,6 +871,7 @@ impl Workspace {
             turn_requests: 0,
             conversation_usage: Usage::default(),
             session_id: None,
+            transfers: Vec::new(),
         });
         let root = remote.info.root.clone();
         self.connect = ConnectState::Connected(remote);

@@ -203,6 +203,14 @@ impl RemoteSession {
         rx.await.map_err(|_| anyhow!("a sessão foi encerrada antes da resposta"))
     }
 
+    /// A new stream on the session's connection, for one file transfer (see `transfer`).
+    pub async fn open_stream(&self) -> Result<(quinn::SendStream, quinn::RecvStream)> {
+        if self.inner.pending.lock().unwrap().is_none() {
+            bail!("a sessão foi encerrada");
+        }
+        self.inner.conn.open_bi().await.map_err(|e| anyhow!("conexão perdida: {e}"))
+    }
+
     pub fn pty_open(&self, cols: u16, rows: u16) {
         let _ = self.inner.out.send(Message::PtyOpen { cols, rows });
     }

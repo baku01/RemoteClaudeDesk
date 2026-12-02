@@ -18,6 +18,7 @@ mod terminal_view;
 mod text_field;
 mod theme;
 mod thread;
+mod transfers;
 mod tree;
 mod ui;
 mod workspace;

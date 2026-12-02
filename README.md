@@ -114,6 +114,22 @@ que caiba em 512 KB, achada em 5 passos. Os tokens de uma imagem dependem só do
 Claude recebe a nota `[Image: original WxH, displayed at wxh. Multiply coordinates by N…]` para
 converter coordenadas.
 
+### Baixar e enviar arquivos
+
+Na árvore de arquivos, cada item mostra ao passar o mouse um botão para **baixar** (arquivo ou pasta
+inteira) para a pasta Downloads deste computador, com um nome novo se já existir (`nome (1).ext`).
+As pastas mostram também um botão para **enviar** arquivos para elas. Também dá para arrastar
+arquivos e pastas do Finder ou do Explorer para uma pasta da árvore (soltos fora de uma pasta, vão
+para a pasta da sessão), ou usar o botão de envio no topo da árvore.
+
+Cada arquivo viaja num stream QUIC próprio, com os bytes como estão: o Claude e o terminal não
+esperam atrás de um arquivo grande, e até 4 arquivos de uma pasta vão ao mesmo tempo. Os dois lados
+gravam num arquivo oculto ao lado e só o renomeiam no fim, então um envio cancelado ou interrompido
+não deixa meio arquivo com o nome certo. Envios obedecem ao modo de acesso, como as gravações do
+Claude; o host vê cada arquivo no registro de atividade, e encerrar a sessão interrompe tudo. O
+progresso aparece embaixo da árvore, com botão de cancelar; um download concluído abre a pasta ao
+clicar.
+
 ### Conversas salvas
 
 Toda conversa é salva ao fim de cada turno, mesmo interrompido ou com erro, em
