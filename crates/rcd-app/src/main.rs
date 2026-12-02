@@ -13,6 +13,7 @@ mod markdown;
 mod menus;
 mod platform_icon;
 mod selectable_text;
+mod sessions;
 mod terminal_view;
 mod text_field;
 mod theme;

@@ -70,6 +70,7 @@ async fn main() -> anyhow::Result<()> {
     agent
         .run_turn(
             "Use the write tool to create smoke.txt containing exactly the line `rcd ok`, then use the read tool on it, then reply with one short sentence.",
+            &[],
             &session,
             &tx,
         )

@@ -504,7 +504,7 @@ async fn agent_runs_claude_tool_calls_on_the_remote_host() {
         &info,
     );
     let (tx, mut rx) = mpsc::unbounded_channel();
-    agent.run_turn("troque dois por 2", &session, &tx).await.unwrap();
+    agent.run_turn("troque dois por 2", &[], &session, &tx).await.unwrap();
 
     assert_eq!(
         std::fs::read_to_string(dir.path().join("notes.txt")).unwrap(),
@@ -589,7 +589,7 @@ async fn agent_calls_the_anthropic_api_directly() {
         &info,
     );
     let (tx, mut rx) = mpsc::unbounded_channel();
-    agent.run_turn("o que diz a.txt?", &session, &tx).await.unwrap();
+    agent.run_turn("o que diz a.txt?", &[], &session, &tx).await.unwrap();
     let mut seen = Vec::new();
     while let Ok(ev) = rx.try_recv() {
         seen.push(ev);
@@ -639,7 +639,7 @@ async fn agent_calls_the_anthropic_api_directly() {
         },
         &info,
     );
-    haiku.run_turn("oi", &session, &tx).await.unwrap();
+    haiku.run_turn("oi", &[], &session, &tx).await.unwrap();
     let (_, body) = requests.recv().await.unwrap();
     assert!(body.get("thinking").is_none() && body.get("output_config").is_none(), "{body}");
     assert_eq!(body["cache_control"], json!({"type": "ephemeral"}));

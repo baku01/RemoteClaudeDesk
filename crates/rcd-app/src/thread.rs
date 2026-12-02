@@ -30,7 +30,11 @@ pub enum ToolState {
 }
 
 pub enum ThreadItem {
-    User(String),
+    User {
+        text: String,
+        /// Attached to the prompt.
+        images: Vec<Arc<gpui::Image>>,
+    },
     Thinking {
         text: String,
         finished: bool,
@@ -45,7 +49,7 @@ pub enum ThreadItem {
         input: Value,
         state: ToolState,
         output: String,
-        /// The screenshot Claude was given (screen tools).
+        /// The image Claude was given (a screenshot, or an image file it read).
         image: Option<Arc<gpui::Image>>,
         expanded: bool,
     },
@@ -113,7 +117,58 @@ impl Thread {
     pub fn has_conversation(&self) -> bool {
         self.items
             .iter()
-            .any(|i| matches!(i, ThreadItem::User(_) | ThreadItem::Assistant(_) | ThreadItem::Thinking { .. }))
+            .any(|i| matches!(i, ThreadItem::User { .. } | ThreadItem::Assistant(_) | ThreadItem::Thinking { .. }))
+    }
+
+    pub fn item(&self, ix: usize) -> Option<&ThreadItem> {
+        self.items.get(ix)
+    }
+
+    pub fn list_state(&self) -> ListState {
+        self.list.clone()
+    }
+
+    /// A saved conversation as the thread showed it (see `history::transcript`): thinking
+    /// collapsed, tool cards closed, a call that never got its result marked as interrupted.
+    pub fn from_transcript(entries: Vec<rcd_core::history::Entry>) -> Self {
+        use rcd_core::history::Entry;
+        let mut thread = Self::default();
+        for entry in entries {
+            thread.push(match entry {
+                Entry::User { text, images } => ThreadItem::User {
+                    text,
+                    images: images.iter().filter_map(crate::sessions::preview).collect(),
+                },
+                Entry::Thinking(text) => ThreadItem::Thinking {
+                    text,
+                    finished: true,
+                    collapsed: true,
+                    started_at: Instant::now(),
+                    duration: None,
+                },
+                Entry::Assistant(text) => ThreadItem::Assistant(text),
+                Entry::Tool { id, name, input, result } => {
+                    let (state, output, image) = match result {
+                        Some(r) => (
+                            if r.ok { ToolState::Done } else { ToolState::Failed },
+                            r.output,
+                            r.image.as_ref().and_then(crate::sessions::preview),
+                        ),
+                        None => (ToolState::Failed, "Interrompido antes de terminar.".to_string(), None),
+                    };
+                    ThreadItem::Tool {
+                        id,
+                        name,
+                        input,
+                        state,
+                        output,
+                        image,
+                        expanded: false,
+                    }
+                }
+            });
+        }
+        thread
     }
 
     pub fn scroll_to_end(&self) {
@@ -125,9 +180,17 @@ impl Thread {
 }
 
 impl Workspace {
+    /// The thread on screen: the session's, or the saved conversation open on the home screen.
+    fn shown_thread_mut(&mut self) -> Option<&mut Thread> {
+        match &mut self.connect {
+            crate::workspace::ConnectState::Connected(remote) => Some(&mut remote.thread),
+            _ => self.history_view.as_mut().map(|v| &mut v.thread),
+        }
+    }
+
     pub fn toggle_thinking_collapsed(&mut self, ix: usize, cx: &mut Context<Self>) {
-        if let Some(remote) = self.remote_mut() {
-            remote.thread.update(ix, |item| {
+        if let Some(thread) = self.shown_thread_mut() {
+            thread.update(ix, |item| {
                 if let ThreadItem::Thinking { collapsed, .. } = item {
                     *collapsed = !*collapsed;
                 }
@@ -137,8 +200,8 @@ impl Workspace {
     }
 
     pub fn toggle_tool_expanded(&mut self, ix: usize, cx: &mut Context<Self>) {
-        if let Some(remote) = self.remote_mut() {
-            remote.thread.update(ix, |item| {
+        if let Some(thread) = self.shown_thread_mut() {
+            thread.update(ix, |item| {
                 if let ThreadItem::Tool { expanded, .. } = item {
                     *expanded = !*expanded;
                 }
@@ -403,7 +466,8 @@ impl Workspace {
     fn render_composer(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (running, closed) = self.remote().map_or((false, true), |r| (r.running, r.closed.is_some()));
         let focused = self.composer.focus_handle(cx).is_focused(window);
-        let has_text = !self.composer.read(cx).text().trim().is_empty();
+        let has_text = !self.composer.read(cx).text().trim().is_empty() || !self.attachments.is_empty();
+        let has_text = has_text && self.attaching == 0;
 
         let action = if running {
             div()
@@ -437,6 +501,14 @@ impl Workspace {
                 .border_1()
                 .border_color(color(if focused { theme::FOCUS_BORDER } else { theme::BORDER }))
                 .when(closed, |d| d.opacity(0.55))
+                // Image files dropped from Finder or Explorer are attached to the prompt.
+                .when(!closed, |d| {
+                    d.drag_over::<gpui::ExternalPaths>(|style, _, _, _| style.border_color(color(theme::ACCENT)).bg(color(theme::HOVER)))
+                        .on_drop(cx.listener(|this, paths: &gpui::ExternalPaths, _, cx| {
+                            this.attach_paths(paths.paths().to_vec(), cx);
+                        }))
+                })
+                .when_some(self.render_attachments(cx), |d, row| d.child(row))
                 .child(
                     div()
                         .id("composer-scroll")
@@ -457,6 +529,11 @@ impl Workspace {
                         .items_center()
                         .gap(px(6.))
                         .pt(px(2.))
+                        .child(
+                            icon_button("composer-attach", Icon::Image, false)
+                                .tooltip(tooltip("Anexar imagens (ou cole com ⌘V / Ctrl+V, ou arraste para cá)"))
+                                .when(!closed, |d| d.on_click(cx.listener(|this, _, _, cx| this.pick_attachments(cx)))),
+                        )
                         .child(self.render_composer_menu(Menu::Model, Icon::Sparkle, MODELS[self.model_ix], "Modelo do Claude", cx))
                         .child(self.render_composer_menu(
                             Menu::Effort,
@@ -552,9 +629,9 @@ impl Workspace {
     }
 }
 
-fn render_item(ix: usize, item: &ThreadItem, ws: &WeakEntity<Workspace>, selection: &Entity<TextSelection>) -> AnyElement {
+pub(crate) fn render_item(ix: usize, item: &ThreadItem, ws: &WeakEntity<Workspace>, selection: &Entity<TextSelection>) -> AnyElement {
     match item {
-        ThreadItem::User(text) => render_user_message(ix, text, ws, selection),
+        ThreadItem::User { text, images } => render_user_message(ix, text, images, ws, selection),
         ThreadItem::Thinking {
             text,
             finished,
@@ -612,9 +689,40 @@ fn render_item(ix: usize, item: &ThreadItem, ws: &WeakEntity<Workspace>, selecti
     }
 }
 
-fn render_user_message(ix: usize, text: &str, ws: &WeakEntity<Workspace>, selection: &Entity<TextSelection>) -> AnyElement {
+fn render_user_message(
+    ix: usize,
+    text: &str,
+    images: &[Arc<gpui::Image>],
+    ws: &WeakEntity<Workspace>,
+    selection: &Entity<TextSelection>,
+) -> AnyElement {
     let copy_text = text.to_string();
     let sel_id = selection_key(("user", ix));
+    let pictures = (!images.is_empty()).then(|| {
+        div()
+            .flex()
+            .flex_wrap()
+            .gap(px(6.))
+            .children(images.iter().enumerate().map(|(n, picture)| {
+                let ws = ws.clone();
+                let pic = picture.clone();
+                div()
+                    .id(("user-image", ix * 64 + n))
+                    .size(px(84.))
+                    .rounded(px(6.))
+                    .overflow_hidden()
+                    .bg(color(0x16181d))
+                    .border_1()
+                    .border_color(color(theme::BORDER))
+                    .cursor_pointer()
+                    .hover(|s| s.border_color(color(theme::ACCENT)))
+                    .tooltip(tooltip("Clique para ampliar"))
+                    .on_click(move |_, _, cx| {
+                        let _ = ws.update(cx, |w, cx| w.open_lightbox(pic.clone(), "Imagem anexada", cx));
+                    })
+                    .child(gpui::img(picture.clone()).size_full().object_fit(gpui::ObjectFit::Cover))
+            }))
+    });
     div()
         .id(("user-msg", ix))
         .group("msg")
@@ -635,9 +743,17 @@ fn render_user_message(ix: usize, text: &str, ws: &WeakEntity<Workspace>, select
                 .text_size(theme::PROSE_TEXT)
                 .line_height(px(22.))
                 .text_color(color(theme::TEXT_BRIGHT))
-                .child(SelectableText::new(sel_id, text.to_string(), selection.clone())),
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .when_some(pictures, |d, p| d.child(p))
+                .when(!text.is_empty(), |d| {
+                    d.child(SelectableText::new(sel_id, text.to_string(), selection.clone()))
+                }),
         )
-        .child(copy_pill(("copy-user", ix), copy_text, "Mensagem copiada", ws))
+        .when(!copy_text.is_empty(), |d| {
+            d.child(copy_pill(("copy-user", ix), copy_text, "Mensagem copiada", ws))
+        })
         .into_any_element()
 }
 
@@ -1086,7 +1202,7 @@ fn render_tool(
                     .overflow_hidden()
                     .cursor_pointer()
                     .hover(|s| s.border_color(color(theme::ACCENT)))
-                    .tooltip(tooltip("Clique para ampliar a captura em tela cheia"))
+                    .tooltip(tooltip("Clique para ampliar a imagem em tela cheia"))
                     .on_click(move |_, _, cx| {
                         let _ = ws_shot.update(cx, |w, cx| w.open_lightbox(pic.clone(), shot_caption.clone(), cx));
                     })

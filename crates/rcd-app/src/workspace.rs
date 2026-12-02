@@ -11,10 +11,11 @@ use gpui::{
 };
 use rcd_core::agent::{self, Agent, AgentConfig, AgentEvent, Backend, ClaudeSettings, Usage};
 use rcd_core::controller::{self, ConnectStatus, RemoteSession, SessionEvent};
+use rcd_core::history::{self, SessionMeta};
 use rcd_core::host::{self, Activity, ConnectionRequest, HostConfig, HostEvent, HostHandle};
 use rcd_core::identity::{self, recent_hosts, Identity};
 use rcd_core::net::{NetConfig, NetStatus, Node, PathKind};
-use rcd_core::protocol::{Access, HostInfo, Op, DEFAULT_PORT, DISCOVERY_PORT};
+use rcd_core::protocol::{Access, HostInfo, Image, Op, DEFAULT_PORT, DISCOVERY_PORT};
 use rcd_core::tools::Outcome;
 use tokio::sync::mpsc;
 
@@ -93,16 +94,25 @@ pub struct Remote {
     pub turn_usage: Usage,
     pub turn_requests: u32,
     pub conversation_usage: Usage,
+    /// The saved conversation this one is (see `history`), once its first turn ended.
+    pub session_id: Option<String>,
 }
 
 enum AgentCommand {
     Prompt {
         text: String,
+        /// Attached to the prompt, ready for the API (see `rcd_core::images`).
+        images: Vec<Image>,
         model: String,
         effort: Option<String>,
     },
     Cancel,
     Reset,
+    /// Continue a saved conversation.
+    Restore {
+        meta: SessionMeta,
+        messages: Vec<serde_json::Value>,
+    },
 }
 
 /// Everything the Tokio side reports to the window.
@@ -112,6 +122,8 @@ enum Update {
     Agent(AgentEvent),
     TurnDone(Option<String>),
     Session(SessionEvent),
+    /// The conversation was saved after a turn, or could not be. Boxed: the largest variant.
+    Saved(Box<Result<SessionMeta, String>>),
 }
 
 pub struct Workspace {
@@ -176,6 +188,17 @@ pub struct Workspace {
     _toast_reset: Option<Task<()>>,
     pub lightbox: Option<(Arc<gpui::Image>, SharedString)>,
 
+    // Saved conversations (see `sessions`)
+    pub saved_sessions: Vec<SessionMeta>,
+    pub show_all_sessions: bool,
+    /// A saved conversation open for reading on the home screen.
+    pub history_view: Option<crate::sessions::HistoryView>,
+    /// (host ID, conversation) to continue once connected to that host.
+    pub resume_after_connect: Option<(String, String)>,
+    /// Images attached to the next prompt.
+    pub attachments: Vec<crate::sessions::Attachment>,
+    pub attaching: usize,
+
     _update_checks: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -183,7 +206,7 @@ pub struct Workspace {
 impl Workspace {
     pub fn new(rt: tokio::runtime::Handle, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let id_field = cx.new(|cx| TextField::new("000 000 000", false, cx).mono());
-        let composer = cx.new(|cx| TextField::new("Peça algo ao Claude na máquina remota…", true, cx));
+        let composer = cx.new(|cx| TextField::new("Peça algo ao Claude na máquina remota…", true, cx).accepts_images());
         let tree_filter = cx.new(|cx| TextField::new("Filtrar arquivos…", false, cx));
         let api_key_field = cx.new(|cx| TextField::new("sk-ant-…", false, cx).mono().masked());
         let selection = cx.new(TextSelection::new);
@@ -205,6 +228,7 @@ impl Workspace {
                     this.prompt_history_ix = None;
                     cx.notify();
                 }
+                TextFieldEvent::PasteImage(image) => this.attach_clipboard_image(image.clone(), cx),
             }),
             cx.subscribe_in(&api_key_field, window, |this, _, ev, _, cx| match ev {
                 TextFieldEvent::Submit => this.save_api_key(cx),
@@ -278,6 +302,12 @@ impl Workspace {
             toast_seq: 0,
             _toast_reset: None,
             lightbox: None,
+            saved_sessions: history::list(),
+            show_all_sessions: false,
+            history_view: None,
+            resume_after_connect: None,
+            attachments: Vec::new(),
+            attaching: 0,
             _update_checks: None,
             _subscriptions: subscriptions,
         };
@@ -342,6 +372,7 @@ impl Workspace {
                 self.composer.update(cx, |f, _| f.focus(window));
             }
             Update::Session(ev) => self.on_session_event(ev, cx),
+            Update::Saved(result) => self.on_saved(*result, cx),
         }
         if !terminal_only {
             cx.notify();
@@ -685,6 +716,8 @@ impl Workspace {
         if matches!(self.connect, ConnectState::Connecting { .. } | ConnectState::Connected(_)) {
             return;
         }
+        // Set again by `resume_saved_session` right after this, for its own connection only.
+        self.resume_after_connect = None;
         let id = identity::normalize_id(self.id_field.read(cx).text());
         if !identity::is_valid_id(&id) {
             self.connect = ConnectState::Idle {
@@ -784,6 +817,7 @@ impl Workspace {
         if let ConnectState::Connecting { attempt, .. } = &self.connect {
             attempt.abort();
         }
+        self.resume_after_connect = None;
         self.connect = ConnectState::Idle { error: None };
         cx.notify();
     }
@@ -810,7 +844,8 @@ impl Workspace {
         let mut config = self.claude_config();
         config.model = MODELS[self.model_ix].into();
         config.effort = Some(EFFORTS[self.effort_ix].into());
-        self.rt.spawn(agent_loop(Agent::new(config, &info), session.clone(), agent_rx, tx));
+        self.rt
+            .spawn(agent_loop(Agent::new(config, &info), info.clone(), session.clone(), agent_rx, tx));
         self.pump(rx, window, cx);
 
         let remote = Box::new(Remote {
@@ -827,9 +862,14 @@ impl Workspace {
             turn_usage: Usage::default(),
             turn_requests: 0,
             conversation_usage: Usage::default(),
+            session_id: None,
         });
         let root = remote.info.root.clone();
         self.connect = ConnectState::Connected(remote);
+        self.history_view = None;
+        if let Some((host_id, session)) = self.resume_after_connect.take() {
+            self.restore_session(&host_id, &session, cx);
+        }
         self.recent_hosts = recent_hosts::load();
         self.tree_filter.update(cx, |f, cx| f.set_text("", cx));
         self.find.open = false;
@@ -837,6 +877,29 @@ impl Workspace {
         self.load_dir(root, cx);
         self.check_claude_status(cx);
         self.composer.update(cx, |f, _| f.focus(window));
+    }
+
+    /// Continues saved conversation `id` in the session just opened, if it is with `host_id`
+    /// (see `resume_saved_session`): the thread shows it again and the agent picks it up.
+    fn restore_session(&mut self, host_id: &str, id: &str, cx: &mut Context<Self>) {
+        let loaded = history::load(id);
+        let Some(remote) = self.remote_mut() else { return };
+        if remote.info.id != host_id {
+            return;
+        }
+        match loaded {
+            Ok((meta, messages)) => {
+                remote.thread = Thread::from_transcript(history::transcript(&messages));
+                remote.conversation_usage = meta.usage;
+                remote.session_id = Some(meta.id.clone());
+                let text = format!("Conversa retomada: {}", meta.title);
+                let _ = remote.agent.send(AgentCommand::Restore { meta, messages });
+                remote.thread.push(ThreadItem::Notice { text, error: false });
+                remote.thread.scroll_to_end();
+                self.show_toast("Conversa retomada", theme::GREEN, cx);
+            }
+            Err(e) => self.show_toast(format!("Não foi possível retomar a conversa: {e:#}"), theme::RED, cx),
+        }
     }
 
     pub fn disconnect(&mut self, cx: &mut Context<Self>) {
@@ -859,6 +922,7 @@ impl Workspace {
         let _ = remote.agent.send(AgentCommand::Reset);
         remote.thread.clear();
         remote.conversation_usage = Usage::default();
+        remote.session_id = None;
         self.selection.update(cx, |s, cx| s.clear(cx));
         self.composer.update(cx, |f, _| f.focus(window));
         self.show_toast("Nova conversa iniciada", theme::ACCENT, cx);
@@ -925,20 +989,34 @@ impl Workspace {
     pub fn send_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.composer.read(cx).text().trim().to_string();
         let (model, effort) = (MODELS[self.model_ix].to_string(), EFFORTS[self.effort_ix].to_string());
+        // Not while an attachment is still being prepared: it would go with the next prompt.
+        let attaching = self.attaching > 0;
+        let has_images = !self.attachments.is_empty();
         let Some(remote) = self.remote_mut() else { return };
-        if text.is_empty() || remote.running || remote.closed.is_some() {
+        if (text.is_empty() && !has_images) || attaching || remote.running || remote.closed.is_some() {
             return;
         }
-        remote.thread.push(ThreadItem::User(text.clone()));
+        let attachments = std::mem::take(&mut self.attachments);
+        let Some(remote) = self.remote_mut() else { return };
+        remote.thread.push(ThreadItem::User {
+            text: text.clone(),
+            images: attachments.iter().map(|a| a.preview.clone()).collect(),
+        });
         remote.thread.scroll_to_end();
         remote.running = true;
         remote.turn_usage = Usage::default();
         remote.turn_requests = 0;
         let _ = remote.agent.send(AgentCommand::Prompt {
             text: text.clone(),
+            images: attachments.into_iter().map(|a| a.image).collect(),
             model,
             effort: Some(effort),
         });
+        if text.is_empty() {
+            self.composer.update(cx, |f, _| f.focus(window));
+            cx.notify();
+            return;
+        }
         if self.prompt_history.last().map(String::as_str) != Some(text.as_str()) {
             self.prompt_history.push(text);
             if self.prompt_history.len() > PROMPT_HISTORY_LIMIT {
@@ -1026,9 +1104,14 @@ impl Workspace {
             },
             AgentEvent::ToolStarted { id, name, input } => {
                 if name == "read" {
+                    // Images show in the tool card, not as text in the editor.
+                    let image = |p: &str| {
+                        let ext = p.rsplit('.').next().unwrap_or_default().to_ascii_lowercase();
+                        ["png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff"].contains(&ext.as_str())
+                    };
                     open = input["path"]
                         .as_str()
-                        .filter(|p| !p.contains(".claude-code-proxy"))
+                        .filter(|p| !p.contains(".claude-code-proxy") && !image(p))
                         .map(String::from);
                 }
                 remote.thread.push(ThreadItem::Tool {
@@ -1048,9 +1131,7 @@ impl Workspace {
             }
             AgentEvent::ToolFinished { id, ok, output, image } => {
                 // Decoded once here, not on every frame.
-                let picture = image
-                    .and_then(|i| i.bytes())
-                    .map(|png| Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, png)));
+                let picture = image.as_ref().and_then(crate::sessions::preview);
                 let found = remote.thread.rposition(|t| matches!(t, ThreadItem::Tool { id: i, .. } if *i == id));
                 if let Some(ix) = found {
                     remote.thread.update(ix, |item| {
@@ -1197,33 +1278,56 @@ async fn join<A: std::future::Future, B: std::future::Future>(a: A, b: B) -> (A:
     (ra.unwrap(), rb.unwrap())
 }
 
+/// Runs the agent for one remote session, and saves the conversation after every turn (see
+/// `history`), whatever way the turn ended.
 async fn agent_loop(
     mut agent: Agent,
+    info: HostInfo,
     session: RemoteSession,
     mut commands: mpsc::UnboundedReceiver<AgentCommand>,
     updates: mpsc::UnboundedSender<Update>,
 ) {
+    // The saved conversation; `None` until the first prompt of a new one.
+    let mut record: Option<SessionMeta> = None;
     while let Some(command) = commands.recv().await {
         match command {
             AgentCommand::Reset => {
                 agent.clear_history();
+                record = None;
+                continue;
+            }
+            AgentCommand::Restore { meta, messages } => {
+                agent.restore(messages);
+                record = Some(meta);
                 continue;
             }
             AgentCommand::Cancel => continue,
-            AgentCommand::Prompt { text, model, effort } => {
+            AgentCommand::Prompt {
+                text,
+                images,
+                model,
+                effort,
+            } => {
+                let meta = record.get_or_insert_with(|| SessionMeta::new(&info, &text, images.len(), &model));
+                meta.model.clone_from(&model);
                 agent.set_model(model, effort);
                 let (tx, mut rx) = mpsc::unbounded_channel();
                 let forward = {
                     let updates = updates.clone();
                     tokio::spawn(async move {
+                        let mut usage = Usage::default();
                         while let Some(ev) = rx.recv().await {
+                            if let AgentEvent::Usage(u) = &ev {
+                                usage.add(u);
+                            }
                             let _ = updates.send(Update::Agent(ev));
                         }
+                        usage
                     })
                 };
                 let mut reset_after = false;
                 let error = tokio::select! {
-                    result = agent.run_turn(&text, &session, &tx) => result.err().map(|e| format!("{e:#}")),
+                    result = agent.run_turn(&text, &images, &session, &tx) => result.err().map(|e| format!("{e:#}")),
                     _ = async {
                         loop {
                             match commands.recv().await {
@@ -1237,16 +1341,36 @@ async fn agent_loop(
                         }
                     } => Some("Interrompido.".to_string()),
                 };
+                drop(tx);
+                let usage = forward.await.unwrap_or_default();
+                if let Some(meta) = record.as_mut() {
+                    meta.turns += 1;
+                    meta.usage.add(&usage);
+                    meta.updated_at = history::now();
+                    let saved = save_conversation(meta.clone(), agent.messages().to_vec()).await;
+                    let _ = updates.send(Update::Saved(Box::new(saved)));
+                }
                 if reset_after {
                     agent.clear_history();
+                    record = None;
                 }
-                drop(tx);
-                let _ = forward.await;
                 if updates.send(Update::TurnDone(error)).is_err() {
                     break;
                 }
             }
         }
+    }
+}
+
+/// Off the async threads: a conversation with images is megabytes of JSON.
+async fn save_conversation(meta: SessionMeta, messages: Vec<serde_json::Value>) -> Result<SessionMeta, String> {
+    if messages.is_empty() {
+        return Err("a conversa ainda não tem mensagens".into());
+    }
+    match tokio::task::spawn_blocking(move || history::save(&meta, &messages).map(|()| meta)).await {
+        Ok(Ok(meta)) => Ok(meta),
+        Ok(Err(e)) => Err(format!("{e:#}")),
+        Err(e) => Err(e.to_string()),
     }
 }
 
