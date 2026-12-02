@@ -179,11 +179,15 @@ pub fn resolve(root: &Path, path: &str) -> PathBuf {
 }
 
 pub async fn read(path: &Path, offset: Option<usize>, limit: Option<usize>) -> Outcome {
-    match tokio::fs::metadata(path).await {
+    let size = match tokio::fs::metadata(path).await {
         Ok(m) if m.is_dir() => return list(path).await,
-        Ok(_) => {}
+        Ok(m) => m.len(),
         Err(e) => return Outcome::err(format!("cannot read {}: {e}", path.display())),
+    };
+    if is_image(path).await {
+        return read_image(path, size).await;
     }
+    let mislabeled = has_image_extension(path);
     // Workbooks, Word and PDF as text, paged like any file.
     let owned = path.to_path_buf();
     // A parser that panics (pdf-extract can, on malformed PDFs) is an error, not a plain-text file.
@@ -200,6 +204,9 @@ pub async fn read(path: &Path, offset: Option<usize>, limit: Option<usize>) -> O
                 Err(e) => return Outcome::err(format!("cannot read {}: {e}", path.display())),
             };
             if bytes[..bytes.len().min(8192)].contains(&0) {
+                if mislabeled {
+                    return Outcome::err(format!("{}{}", path.display(), not_an_image(&bytes)));
+                }
                 return Outcome::err(format!("{} is a binary file ({} bytes)", path.display(), bytes.len()));
             }
             String::from_utf8_lossy(&bytes).into_owned()
@@ -229,7 +236,70 @@ pub async fn read(path: &Path, offset: Option<usize>, limit: Option<usize>) -> O
     } else {
         out.push_str(&format!("\n(End of file - total {total} lines)\n</content>\n"));
     }
+    if mislabeled {
+        out.push_str(&format!("\nNote: {}{}\n", path.display(), not_an_image(text.as_bytes())));
+    }
     Outcome::ok(out)
+}
+
+/// A name that promises an image (Claude Code's check: then a file that is not one is
+/// explained, not just called binary).
+fn has_image_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| ["png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff"].contains(&e.to_ascii_lowercase().as_str()))
+}
+
+fn not_an_image(bytes: &[u8]) -> String {
+    let head: Vec<String> = bytes.iter().take(8).map(|b| format!("{b:02x}")).collect();
+    format!(
+        " has an image extension but its content is not a PNG, JPEG, GIF, WebP, BMP or TIFF image (it starts with {}). \
+         This usually means a download saved an error or login page instead of the image.",
+        head.join(" ")
+    )
+}
+
+/// Whether the file starts like an image `images` reads; the name does not matter.
+async fn is_image(path: &Path) -> bool {
+    let Ok(mut file) = tokio::fs::File::open(path).await else {
+        return false;
+    };
+    let mut header = [0u8; 32];
+    let mut filled = 0;
+    while filled < header.len() {
+        match file.read(&mut header[filled..]).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => filled += n,
+        }
+    }
+    crate::images::sniff(&header[..filled]).is_some()
+}
+
+/// An image file as Claude sees it: a line about it, and the image itself (see `images`).
+async fn read_image(path: &Path, size: u64) -> Outcome {
+    if size > crate::images::MAX_FILE_BYTES {
+        return Outcome::err(format!(
+            "{} is too large to read as an image ({}; the limit is {})",
+            path.display(),
+            crate::images::size_label(size as usize),
+            crate::images::size_label(crate::images::MAX_FILE_BYTES as usize)
+        ));
+    }
+    let bytes = match tokio::fs::read(path).await {
+        Ok(b) => b,
+        Err(e) => return Outcome::err(format!("cannot read {}: {e}", path.display())),
+    };
+    let label = path.display().to_string();
+    // Decoding and re-encoding take a while for a large photo, and a malformed file may panic.
+    match tokio::task::spawn_blocking(move || crate::images::prepare(&bytes)).await {
+        Ok(Ok(prepared)) => Outcome {
+            ok: true,
+            output: prepared.describe(&label),
+            image: Some(prepared.image),
+        },
+        Ok(Err(e)) => Outcome::err(format!("cannot read the image {label}: {e:#}")),
+        Err(e) => Outcome::err(format!("cannot read the image {label}: {e}")),
+    }
 }
 
 pub async fn write(path: &Path, content: &str) -> Outcome {
@@ -560,6 +630,30 @@ pub fn truncate_middle(text: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn reading_an_image_gives_claude_the_image() {
+        let dir = tempfile::tempdir().unwrap();
+        // Recognized by its content, whatever the name says.
+        let path = dir.path().join("picture.dat");
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(3, 2)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        std::fs::write(&path, png.get_ref()).unwrap();
+
+        let out = read(&path, None, None).await;
+        assert!(out.ok, "{}", out.output);
+        assert!(out.output.contains("PNG, 3x2"), "{}", out.output);
+        let image = out.image.expect("the image itself");
+        assert_eq!(image.media_type, "image/png");
+        assert_eq!(image.bytes().unwrap(), *png.get_ref());
+
+        // Not an image: read as text, without one.
+        std::fs::write(&path, "plain text\n").unwrap();
+        let out = read(&path, None, None).await;
+        assert!(out.ok && out.image.is_none(), "{}", out.output);
+    }
 
     #[tokio::test]
     async fn read_edit_write_round_trip() {

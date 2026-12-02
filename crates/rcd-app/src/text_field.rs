@@ -6,7 +6,7 @@
 use std::ops::Range;
 
 use gpui::{
-    actions, div, fill, point, prelude::*, px, size, App, Bounds, ClipboardItem, Context, CursorStyle, Element, ElementId,
+    actions, div, fill, point, prelude::*, px, size, App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, Element, ElementId,
     ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable, GlobalElementId, KeyBinding, LayoutId,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, SharedString, Size, Style, TextAlign, TextRun,
     UTF16Selection, UnderlineStyle, Window, WrappedLine,
@@ -121,12 +121,14 @@ pub fn bind_keys(cx: &mut App) {
     cx.bind_keys(bindings);
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TextFieldEvent {
     Submit,
     Changed,
     HistoryPrev,
     HistoryNext,
+    /// Paste with an image and no text on the clipboard, in a field that takes images.
+    PasteImage(gpui::Image),
 }
 
 #[derive(Clone)]
@@ -158,6 +160,8 @@ pub struct TextField {
     mono: bool,
     /// Shows `*` instead of the text and refuses copy and cut (API keys).
     masked: bool,
+    /// Pasting an image emits `PasteImage` (the composer attaches it).
+    accepts_images: bool,
     /// Horizontal scroll offset for single-line fields.
     scroll_x: Pixels,
     /// Layout captured during the most recent paint, used for mouse hit-testing & vertical motion.
@@ -190,6 +194,7 @@ impl TextField {
             multiline,
             mono: false,
             masked: false,
+            accepts_images: false,
             scroll_x: Pixels::ZERO,
             layout: None,
             is_selecting: false,
@@ -202,6 +207,11 @@ impl TextField {
 
     pub fn mono(mut self) -> Self {
         self.mono = true;
+        self
+    }
+
+    pub fn accepts_images(mut self) -> Self {
+        self.accepts_images = true;
         self
     }
 
@@ -539,8 +549,20 @@ impl TextField {
     }
 
     fn paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+        let Some(item) = cx.read_from_clipboard() else { return };
+        if let Some(text) = item.text() {
             self.replace_range_internal(self.selected.clone(), &text, true, cx);
+            return;
+        }
+        if !self.accepts_images {
+            return;
+        }
+        let image = item.entries().iter().find_map(|entry| match entry {
+            gpui::ClipboardEntry::Image(image) => Some(image.clone()),
+            _ => None,
+        });
+        if let Some(image) = image {
+            cx.emit(TextFieldEvent::PasteImage(image));
         }
     }
 
@@ -1011,19 +1033,28 @@ impl Element for TextFieldElement {
         let caret = prepaint.caret.take();
         let lines = std::mem::take(&mut prepaint.lines);
 
-        window.paint_layer(bounds, |window| {
-            for quad in selections {
-                window.paint_quad(quad);
-            }
-            let mut y = bounds.top();
-            for line in &lines {
-                let origin = point(bounds.left() - scroll_x, y);
-                let _ = line.paint(origin, line_height, TextAlign::Left, Some(bounds), window, cx);
-                y += line.size(line_height).height;
-            }
-            if let Some(caret_quad) = caret {
-                window.paint_quad(caret_quad);
-            }
+        // Clipped to the field's width: a single-line field scrolls its text sideways, and what
+        // scrolled out (a long masked key, say) must not be drawn over whatever is beside the field.
+        // A few pixels of slack above and below keep glyphs that overhang the line box.
+        let clip = Bounds::new(
+            point(bounds.left(), bounds.top() - px(4.)),
+            size(bounds.size.width, bounds.size.height + px(8.)),
+        );
+        window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
+            window.paint_layer(bounds, |window| {
+                for quad in selections {
+                    window.paint_quad(quad);
+                }
+                let mut y = bounds.top();
+                for line in &lines {
+                    let origin = point(bounds.left() - scroll_x, y);
+                    let _ = line.paint(origin, line_height, TextAlign::Left, Some(bounds), window, cx);
+                    y += line.size(line_height).height;
+                }
+                if let Some(caret_quad) = caret {
+                    window.paint_quad(caret_quad);
+                }
+            })
         });
 
         self.field.update(cx, |field, _| {

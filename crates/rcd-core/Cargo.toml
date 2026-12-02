@@ -44,7 +44,9 @@ socket2 = { version = "0.6", features = ["all"] }
 # text instead of images.
 xcap = "0.9.11"
 enigo = "0.6"
-image = { version = "0.25", default-features = false, features = ["png"] }
+# Also the images Claude reads (`images`): decoded and re-encoded natively. The same codecs
+# gpui already builds, so nothing new is compiled.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff"] }
 
 # Searching the host's files (`grep`, `glob`) with ripgrep's own crates: .gitignore aware.
 ignore = "0.4"

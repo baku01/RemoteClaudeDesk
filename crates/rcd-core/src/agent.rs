@@ -30,7 +30,7 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::controller::RemoteSession;
-use crate::protocol::{HostInfo, Op};
+use crate::protocol::{HostInfo, Image, Op};
 use crate::tools::{self, Outcome};
 
 pub const DEFAULT_PROXY_URL: &str = "http://127.0.0.1:8788";
@@ -55,7 +55,8 @@ const KEEP_SCREENSHOTS: usize = 3;
 /// point, so the rest is cached anew once; in batches that happens once every few screenshots
 /// instead of on every one (as in Anthropic's computer-use demo, `loop.py`, MIT).
 const PRUNE_BATCH: usize = 5;
-const PRUNED_SCREENSHOT: &str = "[Older screenshot removed to save tokens. Take a new screenshot if you need to see the screen again.]";
+const INTERRUPTED: &str = "[Request interrupted by user for tool use]";
+const PRUNED_SCREENSHOT: &str = "[Older image removed to save tokens. Take a new screenshot or read the file again if you need to see it.]";
 
 /// Where Claude runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -244,7 +245,8 @@ pub enum AgentEvent {
 
 /// What one request cost, in the API's terms. Input is split three ways: `input` at full price,
 /// `cache_read` at a tenth, `cache_write` at 1.25 times.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Usage {
     pub input: u64,
     pub cache_read: u64,
@@ -358,13 +360,31 @@ impl Agent {
         self.messages.clear();
     }
 
-    /// One user prompt, through every tool round, until Claude ends its turn.
+    /// The conversation so far, in the Messages API's terms (what `history` saves).
+    pub fn messages(&self) -> &[Value] {
+        &self.messages
+    }
+
+    /// Continues a saved conversation (see `history`). A tool round cut short when it was saved
+    /// is answered as interrupted before the next prompt.
+    pub fn restore(&mut self, messages: Vec<Value>) {
+        self.messages = messages;
+    }
+
+    /// One user prompt, with the images attached to it, through every tool round, until Claude
+    /// ends its turn.
     ///
     /// Cancelling (dropping the future) is safe: `messages` only grows at points where the
     /// history is valid, and `close_dangling_tool_calls` repairs an interrupted tool round.
-    pub async fn run_turn(&mut self, prompt: &str, runner: &dyn ToolRunner, events: &UnboundedSender<AgentEvent>) -> Result<()> {
+    pub async fn run_turn(
+        &mut self,
+        prompt: &str,
+        images: &[Image],
+        runner: &dyn ToolRunner,
+        events: &UnboundedSender<AgentEvent>,
+    ) -> Result<()> {
         self.close_dangling_tool_calls();
-        self.push_user_blocks(vec![json!({ "type": "text", "text": prompt })]);
+        self.push_user_blocks(prompt_blocks(prompt, images));
         loop {
             self.prune_old_screenshots();
             let (content, stop_reason) = self.request(events).await?;
@@ -463,9 +483,10 @@ impl Agent {
         if ids.is_empty() {
             return;
         }
+        // Claude Code's words, which the model knows.
         let results = ids
             .into_iter()
-            .map(|id| json!({ "type": "tool_result", "tool_use_id": id, "is_error": true, "content": [{ "type": "text", "text": "Interrupted by the user before it ran." }] }))
+            .map(|id| json!({ "type": "tool_result", "tool_use_id": id, "is_error": true, "content": [{ "type": "text", "text": INTERRUPTED }] }))
             .collect();
         self.push_user_blocks(results);
     }
@@ -591,6 +612,18 @@ impl Agent {
         }
         bail!("a resposta de {service} terminou antes do fim da mensagem")
     }
+}
+
+/// A prompt as user content: the images first, as the vision docs advise, then the text.
+fn prompt_blocks(prompt: &str, images: &[Image]) -> Vec<Value> {
+    let mut blocks: Vec<Value> = images
+        .iter()
+        .map(|image| json!({ "type": "image", "source": { "type": "base64", "media_type": image.media_type, "data": image.data } }))
+        .collect();
+    if !prompt.trim().is_empty() || blocks.is_empty() {
+        blocks.push(json!({ "type": "text", "text": prompt }));
+    }
+    blocks
 }
 
 /// The `todo` tool runs here, not on the host: the list lives in the conversation, and its
@@ -822,8 +855,8 @@ pub fn system_prompt(host: &HostInfo, backend: Backend) -> String {
          Read a file before editing it, and prefer `edit` with an exact snippet over rewriting whole files. Interactive \
          programs (editors, pagers, prompts) cannot be driven through bash; use non-interactive flags. Everything you do \
          is shown live to the remote computer's owner, who can end the session at any time.\n\n\
-         Find things with grep and glob rather than reading or listing everything. Office files need no other \
-         program: read shows Word and PDF as text; xlsx_read/xlsx_write and docx_write read and change workbooks \
+         Find things with grep and glob rather than reading or listing everything. Office files and images need \
+         no other program: read shows images to you, Word and PDF as text; xlsx_read/xlsx_write and docx_write read and change workbooks \
          and documents in place.\n\n\
          The person chooses an access mode (read only, changes in the working directory, or full access) and the \
          remote computer enforces it. When a tool is refused because of it, do not look for a way around: say what \
@@ -980,7 +1013,7 @@ fn file_tool_definitions() -> Value {
     json!([
         {
             "name": "read",
-            "description": "Read a file on the remote computer. Returns numbered lines (`N: text`). Without offset/limit it returns up to 2000 lines from the start; for large files, read a window with offset (1-based first line) and limit. Reading a directory lists it. Word (.docx) and PDF files come back as their text (headings as #, table rows as | a | b |, PDF pages marked); a workbook (.xlsx) as its sheets and first rows, as xlsx_read does.",
+            "description": "Read a file on the remote computer. Returns numbered lines (`N: text`). Without offset/limit it returns up to 2000 lines from the start; for large files, read a window with offset (1-based first line) and limit. Reading a directory lists it. Image files (PNG, JPEG, GIF, WebP, BMP, TIFF) come back as the image itself, which you see; large ones are scaled down, and the result says how to map coordinates back. Word (.docx) and PDF files come back as their text (headings as #, table rows as | a | b |, PDF pages marked); a workbook (.xlsx) as its sheets and first rows, as xlsx_read does.",
             "input_schema": {
                 "type": "object",
                 "properties": {
@@ -1154,6 +1187,42 @@ mod tests {
             effort: None,
         };
         Agent::new(config, &host)
+    }
+
+    #[test]
+    fn attached_images_come_before_the_prompt() {
+        let image = Image {
+            media_type: "image/jpeg".into(),
+            data: "abc".into(),
+        };
+        let blocks = prompt_blocks("o que é isto?", std::slice::from_ref(&image));
+        assert_eq!(
+            blocks,
+            [
+                json!({ "type": "image", "source": { "type": "base64", "media_type": "image/jpeg", "data": "abc" } }),
+                json!({ "type": "text", "text": "o que é isto?" }),
+            ]
+        );
+        // An image alone is a prompt too; nothing at all is still a (blank) text.
+        assert_eq!(prompt_blocks("  ", std::slice::from_ref(&image)).len(), 1);
+        assert_eq!(prompt_blocks("", &[]), [json!({ "type": "text", "text": "" })]);
+    }
+
+    #[test]
+    fn a_restored_conversation_continues_where_it_stopped() {
+        let mut first = agent(Backend::Anthropic);
+        first.push_user_blocks(prompt_blocks("oi", &[]));
+        first
+            .messages
+            .push(json!({ "role": "assistant", "content": [{ "type": "tool_use", "id": "t1", "name": "read", "input": {} }] }));
+        let saved = first.messages().to_vec();
+
+        let mut second = agent(Backend::Anthropic);
+        second.restore(saved.clone());
+        assert_eq!(second.messages(), saved.as_slice());
+        // The tool call that never got its result is closed before the next prompt.
+        second.close_dangling_tool_calls();
+        assert_eq!(second.messages().last().unwrap()["content"][0]["tool_use_id"], "t1");
     }
 
     fn screenshot_round(agent: &mut Agent, n: usize) {

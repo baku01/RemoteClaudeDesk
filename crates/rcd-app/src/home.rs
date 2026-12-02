@@ -30,51 +30,61 @@ impl Workspace {
         cx.notify();
     }
 
-    pub fn render_home(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    pub fn render_home(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        if self.history_view.is_some() {
+            return self.render_history_view(cx);
+        }
         let narrow = window.viewport_size().width < px(860.);
-        div().id("home").flex_1().min_h_0().overflow_y_scroll().child(
-            div().flex().justify_center().px(px(28.)).py(px(28.)).child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(18.))
-                    .w_full()
-                    .max_w(px(1020.))
-                    .child(self.render_home_header())
-                    .when_some(self.hosting.clone(), |d, who| d.child(self.render_hosting_banner(who, cx)))
-                    .when(!self.permission_issues.is_empty(), |d| d.child(self.render_permissions(cx)))
-                    .child(
-                        div()
-                            .flex()
-                            .when(narrow, |d| d.flex_col())
-                            .gap(px(18.))
-                            .items_start()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(16.))
-                                    .flex_1()
-                                    .min_w_0()
-                                    .when(narrow, |d| d.w_full())
-                                    .child(self.render_this_computer(cx))
-                                    .when(!self.host_log.is_empty(), |d| d.child(self.render_activity(cx))),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(16.))
-                                    .flex_1()
-                                    .min_w_0()
-                                    .when(narrow, |d| d.w_full())
-                                    .child(self.render_connect_form(window, cx))
-                                    .when(!self.recent_hosts.is_empty(), |d| d.child(self.render_recent_hosts(cx)))
-                                    .child(self.render_claude_card(window, cx)),
-                            ),
-                    ),
-            ),
-        )
+        div()
+            .id("home")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .child(
+                div().flex().justify_center().px(px(28.)).py(px(28.)).child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(18.))
+                        .w_full()
+                        .max_w(px(1020.))
+                        .child(self.render_home_header())
+                        .when_some(self.hosting.clone(), |d, who| d.child(self.render_hosting_banner(who, cx)))
+                        .when(!self.permission_issues.is_empty(), |d| d.child(self.render_permissions(cx)))
+                        .child(
+                            div()
+                                .flex()
+                                .when(narrow, |d| d.flex_col())
+                                .gap(px(18.))
+                                .items_start()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(16.))
+                                        .flex_1()
+                                        .min_w_0()
+                                        .when(narrow, |d| d.w_full())
+                                        .child(self.render_this_computer(cx))
+                                        .when(!self.saved_sessions.is_empty(), |d| d.child(self.render_saved_sessions(cx)))
+                                        .when(!self.host_log.is_empty(), |d| d.child(self.render_activity(cx))),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(16.))
+                                        .flex_1()
+                                        .min_w_0()
+                                        .when(narrow, |d| d.w_full())
+                                        .child(self.render_connect_form(window, cx))
+                                        .when(!self.recent_hosts.is_empty(), |d| d.child(self.render_recent_hosts(cx)))
+                                        .child(self.render_claude_card(window, cx)),
+                                ),
+                        ),
+                ),
+            )
+            .into_any_element()
     }
 
     fn render_home_header(&self) -> impl IntoElement {
@@ -735,6 +745,7 @@ impl Workspace {
                             .items_center()
                             .flex_1()
                             .min_w_0()
+                            .overflow_hidden()
                             .h(px(32.))
                             .px(px(10.))
                             .rounded(px(6.))

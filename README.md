@@ -43,8 +43,8 @@ flowchart TB
   configuração, com permissão de leitura só do seu usuário. Para gastar menos, o app pede *cache
   automático* (o histórico já enviado é relido a 10% do preço a cada pedido, enquanto a conversa
   não fica parada mais de 5 minutos), corta resultados de ferramentas em 50 mil caracteres (~12 mil
-  tokens) e orienta o Claude a ler arquivos em partes. Das capturas de tela, só as 3 mais recentes
-  continuam no histórico: as antigas viram uma nota, em lotes de 5, para o cache se refazer uma vez
+  tokens) e orienta o Claude a ler arquivos em partes. Das imagens (capturas de tela e arquivos
+  lidos), só as 3 mais recentes continuam no histórico: as antigas viram uma nota, em lotes de 5, para o cache se refazer uma vez
   por lote e não a cada captura. Em sobrecarga (429/529) tenta de novo até 3 vezes.
 
 A escolha vale a partir da próxima conexão. Nos dois modos, cada turno termina com uma linha de
@@ -92,6 +92,38 @@ Claude, e não passam pelo modo.
 
 Nada disso precisa de Office ou Python no host. Gravações vão para um arquivo ao lado e são
 renomeadas por cima, então uma falha nunca deixa meio arquivo.
+
+### Imagens
+
+O Claude vê imagens de duas formas, as duas tratadas em Rust (`rcd_core::images`), sem outro
+programa:
+
+- **`read` de uma imagem** no host (PNG, JPEG, GIF, WebP, BMP ou TIFF, reconhecida pelo conteúdo e
+  não pelo nome) devolve a própria imagem, com uma linha sobre ela (formato, tamanho, como foi
+  enviada). Um arquivo com nome de imagem que não é uma (uma página de erro salva como `.png`) é
+  explicado como tal.
+- **Anexos na mensagem**: cole com ⌘V / Ctrl+V, arraste arquivos para o campo de mensagem ou use o
+  botão de imagem. Até 20 por mensagem; vão antes do texto, como a documentação de visão recomenda.
+
+A política é a do Claude Code: até 2000×2000 px e 3,75 MB (5 MB em base64), a imagem vai como
+está, byte a byte. Maior que isso, é reduzida para caber (com a orientação EXIF aplicada) e
+recodificada: JPEG continua JPEG, o resto vira PNG; ainda pesada, vira JPEG com qualidade 80, 60, 40
+e 20, e por fim com 1000 px de largura. Depois, o que passar de 512 KB ganha a melhor qualidade JPEG
+que caiba em 512 KB, achada em 5 passos. Os tokens de uma imagem dependem só dos pixels (cerca de
+`⌈largura/28⌉ × ⌈altura/28⌉`), então isso reduz o envio sem mudar o custo. Quando o tamanho muda, o
+Claude recebe a nota `[Image: original WxH, displayed at wxh. Multiply coordinates by N…]` para
+converter coordenadas.
+
+### Conversas salvas
+
+Toda conversa é salva ao fim de cada turno, mesmo interrompido ou com erro, em
+`sessions/<id>/` na pasta de configuração: `session.json` (título, computador, datas, mensagens,
+tokens) e `messages.json` (o histórico no formato da Messages API, com as imagens). Os arquivos são
+gravados ao lado e renomeados por cima, com permissão só do seu usuário.
+
+Na tela inicial, **Conversas salvas** lista as mais recentes. Clicar abre a conversa para leitura,
+sem conexão; **Retomar** conecta ao computador dela e, depois de aceita, o Claude continua de onde
+parou, com o histórico inteiro. O ícone de lixeira apaga a conversa.
 
 ### Controle da tela (opcional)
 
@@ -180,7 +212,7 @@ recusa publicar uma release para macOS.
 | `RCD_EFFORT` | `medium` | Esforço inicial: `low` a `max` |
 | `RCD_PORT` | `47800` | Porta UDP do app (se estiver ocupada, usa qualquer uma livre) |
 | `RCD_ROOT` | pasta do usuário | Diretório de trabalho do host |
-| `RCD_CONFIG_DIR` | pasta de configuração do sistema | Onde ficam o ID (`identity.json`) e a escolha do Claude (`claude.json`) |
+| `RCD_CONFIG_DIR` | pasta de configuração do sistema | Onde ficam o ID (`identity.json`), a escolha do Claude (`claude.json`) e as conversas salvas (`sessions/`) |
 | `RCD_NO_UPDATE` | — | Desliga a atualização automática |
 
 ## Desenvolvimento
