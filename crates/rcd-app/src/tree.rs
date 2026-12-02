@@ -285,14 +285,28 @@ impl Workspace {
                     .cursor_text()
                     .on_click(cx.listener(|this, _, window, cx| this.tree_filter.update(cx, |f, _| f.focus(window))))
                     .child(icon(Icon::Search, color(theme::DIM)).size(px(12.)))
-                    .child(div().flex_1().min_w_0().text_size(theme::UI_SMALL).child(self.tree_filter.clone()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .text_size(theme::UI_SMALL)
+                            .child(self.tree_filter.clone()),
+                    )
                     .when(!filter_text.is_empty(), |d| {
                         d.child(
                             div()
                                 .id("clear-tree-filter")
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .justify_center()
+                                .size(px(18.))
+                                .rounded(px(4.))
                                 .cursor_pointer()
-                                .rounded(px(3.))
-                                .hover(|s| s.bg(color(theme::HOVER)))
+                                .hover(|s| s.bg(color(theme::HOVER_STRONG)))
+                                .active(|s| s.bg(color(theme::SELECTED)))
+                                .tooltip(tooltip("Limpar filtro"))
                                 .child(icon(Icon::Close, color(theme::MUTED)).size(px(11.)))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     cx.stop_propagation();
@@ -366,6 +380,7 @@ impl Workspace {
                     .child(icon(glyph, color(icon_col)).size(px(13.)))
                     .child(
                         div()
+                            .flex_1()
                             .min_w_0()
                             .truncate()
                             .text_color(color(if selected { theme::TEXT_BRIGHT } else { theme::TEXT }))

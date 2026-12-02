@@ -286,7 +286,7 @@ impl Workspace {
                             .border_b_1()
                             .border_color(color(theme::BORDER))
                             .child(icon(Icon::Search, color(theme::DIM)).size(px(13.)))
-                            .child(div().flex_1().min_w_0().child(self.menus.model_filter.clone())),
+                            .child(div().flex_1().min_w_0().overflow_hidden().child(self.menus.model_filter.clone())),
                     )
                     .child(menu_title(model_provider)),
                 Menu::Effort => d.w(px(220.)).child(menu_title("Esforço de raciocínio")),

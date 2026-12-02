@@ -66,6 +66,7 @@ impl Workspace {
                     .flex()
                     .flex_1()
                     .min_w_0()
+                    .overflow_hidden()
                     .items_center()
                     .gap(px(8.))
                     .child(icon(Icon::Logo, color(theme::TEXT_BRIGHT)).size(px(15.)))
@@ -87,7 +88,8 @@ impl Workspace {
                     .when_some(detail, |d, text| {
                         d.child(
                             div()
-                                .flex_none()
+                                .min_w_0()
+                                .truncate()
                                 .text_size(theme::UI_SMALL)
                                 .text_color(color(theme::DIM))
                                 .child(text),
@@ -194,19 +196,21 @@ impl Workspace {
             .h(theme::STATUS_HEIGHT)
             .px(px(10.))
             .gap(px(8.))
+            .overflow_hidden()
             .bg(color(theme::BAR))
             .border_t_1()
             .border_color(color(theme::BORDER))
             .text_size(theme::UI_SMALL)
             .text_color(color(theme::MUTED))
             .child(icon(Icon::Monitor, color(theme::MUTED)).size(px(13.)))
-            .child(div().text_color(color(theme::TEXT)).child(machine))
-            .child(div().text_color(color(theme::DIM)).child(state))
+            .child(div().max_w(px(160.)).truncate().text_color(color(theme::TEXT)).child(machine))
+            .child(div().flex_none().whitespace_nowrap().text_color(color(theme::DIM)).child(state))
             .when_some(self.hosting.as_ref(), |d, who| {
                 let screen = self.hosting_screen;
                 d.child(
                     div()
                         .flex()
+                        .flex_none()
                         .items_center()
                         .gap(px(5.))
                         .ml(px(6.))
@@ -219,7 +223,7 @@ impl Workspace {
                         .border_color(color(theme::YELLOW))
                         .text_color(color(theme::YELLOW))
                         .child(icon(Icon::Shield, color(theme::YELLOW)).size(px(12.)))
-                        .child(format!("{who} acessando"))
+                        .child(div().max_w(px(140.)).truncate().child(format!("{who} acessando")))
                         .when(screen, |d| {
                             d.child(pulse_dot("status-screen-pulse", px(6.), theme::YELLOW)).child(
                                 status_item("status-stop-screen", false)
@@ -244,10 +248,12 @@ impl Workspace {
                         ),
                 )
             })
-            .child(div().flex_1())
+            .child(div().flex_1().min_w_0())
             .when_some(cursor, |d, (line, col)| {
                 d.child(
                     div()
+                        .flex_none()
+                        .whitespace_nowrap()
                         .px(px(6.))
                         .font_family(theme::code_family())
                         .text_size(px(11.5))
@@ -277,6 +283,7 @@ impl Workspace {
                         .px(px(6.))
                         .h(px(20.))
                         .rounded(px(4.))
+                        .whitespace_nowrap()
                         .bg(color(theme::BG))
                         .border_1()
                         .border_color(color(theme::BORDER))
@@ -351,14 +358,16 @@ impl Workspace {
         div()
             .id("network-status")
             .flex()
+            .flex_none()
             .items_center()
             .gap(px(5.))
             .px(px(6.))
             .h(px(22.))
             .rounded(px(5.))
+            .whitespace_nowrap()
             .hover(|s| s.bg(color(theme::HOVER)))
             .tooltip(tooltip(tip))
-            .child(div().size(px(7.)).rounded_full().bg(color(dot)))
+            .child(div().size(px(7.)).flex_none().rounded_full().bg(color(dot)))
             .child(label)
     }
 
@@ -407,11 +416,13 @@ fn pane_toggle(id: &'static str, glyph: Icon, label: &'static str, on: bool) -> 
     div()
         .id(id)
         .flex()
+        .flex_none()
         .items_center()
         .gap(px(5.))
         .h(px(24.))
         .px(px(8.))
         .rounded(px(5.))
+        .whitespace_nowrap()
         .cursor_pointer()
         .text_color(color(fg))
         .when(on, |d| d.bg(color(theme::HOVER)))

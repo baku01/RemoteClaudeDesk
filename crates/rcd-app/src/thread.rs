@@ -243,11 +243,13 @@ impl Workspace {
                 d.child(
                     div()
                         .flex()
+                        .flex_none()
                         .items_center()
                         .gap(px(5.))
                         .px(px(6.))
                         .h(px(20.))
                         .rounded(px(4.))
+                        .whitespace_nowrap()
                         .bg(color(theme::HOVER))
                         .text_size(px(11.))
                         .text_color(color(theme::ACCENT))
@@ -368,6 +370,8 @@ impl Workspace {
                                 })))
                                 .child(
                                     div()
+                                        .min_w_0()
+                                        .truncate()
                                         .text_size(px(15.))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(color(theme::TEXT_BRIGHT))
@@ -392,7 +396,7 @@ impl Workspace {
                                 .text_size(theme::UI_SMALL)
                                 .text_color(color(theme::MUTED))
                                 .child(icon(Icon::Folder, color(theme::DIM)).size(px(13.)))
-                                .child(div().font_family(theme::code_family()).min_w_0().truncate().child(root)),
+                                .child(div().flex_1().font_family(theme::code_family()).min_w_0().truncate().child(root)),
                         )
                         .child(
                             div()
@@ -402,7 +406,12 @@ impl Workspace {
                                 .text_size(px(11.5))
                                 .text_color(color(theme::DIM))
                                 .child(icon(Icon::Shield, color(theme::GREEN)).size(px(12.)))
-                                .child(format!("Conexão direta criptografada · Código {code}")),
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(format!("Conexão direta criptografada · Código {code}")),
+                                ),
                         ),
                 )
                 .when_some(closed, |d, reason| {
@@ -469,24 +478,30 @@ impl Workspace {
         let has_text = !self.composer.read(cx).text().trim().is_empty() || !self.attachments.is_empty();
         let has_text = has_text && self.attaching == 0;
 
+        let action_enabled = running || (has_text && !closed);
         let action = if running {
             div()
                 .id("stop")
                 .bg(color(theme::RED))
+                .cursor_pointer()
                 .hover(|s| s.opacity(0.85))
+                .active(|s| s.opacity(0.7))
                 .tooltip(tooltip("Parar o Claude"))
                 .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
                 .child(icon(Icon::Stop, color(theme::BG)).size(px(11.)))
         } else {
             div()
                 .id("send")
-                .bg(color(if has_text && !closed { theme::ACCENT } else { theme::HOVER }))
-                .when(has_text && !closed, |d| {
-                    d.hover(|s| s.opacity(0.9))
+                .bg(color(if action_enabled { theme::ACCENT } else { theme::HOVER }))
+                .when(action_enabled, |d| {
+                    d.cursor_pointer()
+                        .hover(|s| s.opacity(0.9))
+                        .active(|s| s.opacity(0.7))
                         .tooltip(tooltip("Enviar mensagem (Enter)"))
                         .on_click(cx.listener(|this, _, window, cx| this.send_prompt(window, cx)))
                 })
-                .child(icon(Icon::ArrowUp, color(if has_text && !closed { 0x1b1d22 } else { theme::DIM })).size(px(14.)))
+                .when(!action_enabled, |d| d.cursor_default())
+                .child(icon(Icon::ArrowUp, color(if action_enabled { 0x1b1d22 } else { theme::DIM })).size(px(14.)))
         };
 
         div().flex_none().px(px(14.)).pt(px(6.)).pb(px(14.)).child(
@@ -531,8 +546,12 @@ impl Workspace {
                         .pt(px(2.))
                         .child(
                             icon_button("composer-attach", Icon::Image, false)
+                                .bg(color(theme::BAR))
+                                .border_1()
+                                .border_color(color(theme::BORDER))
                                 .tooltip(tooltip("Anexar imagens (ou cole com ⌘V / Ctrl+V, ou arraste para cá)"))
-                                .when(!closed, |d| d.on_click(cx.listener(|this, _, _, cx| this.pick_attachments(cx)))),
+                                .when(!closed, |d| d.on_click(cx.listener(|this, _, _, cx| this.pick_attachments(cx))))
+                                .when(closed, |d| d.cursor_default()),
                         )
                         .child(self.render_composer_menu(Menu::Model, Icon::Sparkle, MODELS[self.model_ix], "Modelo do Claude", cx))
                         .child(self.render_composer_menu(
@@ -549,10 +568,12 @@ impl Workspace {
                             "O que o Claude pode fazer no computador remoto",
                             cx,
                         ))
-                        .child(div().flex_1())
+                        .child(div().flex_1().min_w_0())
                         .child(
                             div()
                                 .id("composer-newline-hint")
+                                .flex_none()
+                                .whitespace_nowrap()
                                 .text_size(px(11.))
                                 .text_color(color(theme::DIM))
                                 .tooltip(tooltip("Shift+Enter para quebrar linha · Enter para enviar"))
@@ -565,9 +586,7 @@ impl Workspace {
                                 .items_center()
                                 .justify_center()
                                 .size(px(26.))
-                                .rounded(px(6.))
-                                .cursor_pointer()
-                                .active(|s| s.opacity(0.7)),
+                                .rounded(px(6.)),
                         ),
                 ),
         )
@@ -606,11 +625,13 @@ impl Workspace {
                 div()
                     .id(id)
                     .flex()
+                    .flex_none()
                     .items_center()
                     .gap(px(4.))
                     .h(px(24.))
                     .px(px(7.))
                     .rounded(px(5.))
+                    .whitespace_nowrap()
                     .cursor_pointer()
                     .text_size(px(12.))
                     .text_color(color(fg))
@@ -847,6 +868,8 @@ fn render_thinking_block(
                 })
                 .child(
                     div()
+                        .flex_none()
+                        .whitespace_nowrap()
                         .text_size(px(12.))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(color(if !finished { theme::TEXT_BRIGHT } else { theme::MUTED }))
@@ -1355,6 +1378,7 @@ fn expand_footer(ix: usize, hidden: usize, expanded: bool, ws: &WeakEntity<Works
         .text_size(px(11.5))
         .text_color(color(theme::ACCENT))
         .hover(|s| s.bg(color(theme::HOVER)))
+        .active(|s| s.bg(color(theme::SELECTED)))
         .child(label)
         .on_click(move |_, _, cx| {
             let _ = ws.update(cx, |w, cx| w.toggle_tool_expanded(ix, cx));
@@ -1384,7 +1408,8 @@ fn code_snippet(
         .child(
             div()
                 .id(("tool-code-scroll", ix * 10 + sub))
-                .px(px(10.))
+                .pl(px(10.))
+                .pr(px(72.))
                 .py(px(6.))
                 .overflow_x_scroll()
                 .text_color(color(theme::TEXT))
@@ -1396,9 +1421,13 @@ fn code_snippet(
                 .absolute()
                 .top(px(4.))
                 .right(px(6.))
+                .flex()
+                .items_center()
+                .gap(px(4.))
                 .px(px(6.))
-                .py(px(2.))
+                .h(px(20.))
                 .rounded(px(4.))
+                .whitespace_nowrap()
                 .bg(color(theme::BAR))
                 .border_1()
                 .border_color(color(theme::BORDER))
@@ -1408,6 +1437,8 @@ fn code_snippet(
                 .text_color(color(theme::MUTED))
                 .hover(|s| s.bg(color(theme::HOVER)).text_color(color(theme::TEXT_BRIGHT)))
                 .active(|s| s.bg(color(theme::SELECTED)))
+                .tooltip(tooltip("Copiar conteúdo"))
+                .child(icon(Icon::Copy, color(theme::MUTED)).size(px(10.)))
                 .child("Copiar")
                 .on_click(move |_, _, cx| {
                     cx.stop_propagation();

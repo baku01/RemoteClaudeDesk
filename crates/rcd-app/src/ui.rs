@@ -27,8 +27,9 @@ impl Render for Tooltip {
         // GPUI places a tooltip at the mouse; the padding keeps it clear of the cursor.
         div().pl(px(8.)).pt(px(12.)).child(
             div()
+                .max_w(px(340.))
                 .px(px(8.))
-                .py(px(4.))
+                .py(px(5.))
                 .rounded(px(5.))
                 .bg(color(theme::ELEVATED))
                 .border_1()
@@ -36,6 +37,7 @@ impl Render for Tooltip {
                 .shadow_md()
                 .font_family(theme::ui_font())
                 .text_size(theme::UI_SMALL)
+                .line_height(px(16.))
                 .text_color(color(theme::TEXT))
                 .child(self.text.clone()),
         )
@@ -88,6 +90,7 @@ pub fn status_item(id: impl Into<ElementId>, open: bool) -> Stateful<Div> {
         .h(px(22.))
         .px(px(6.))
         .rounded(px(5.))
+        .whitespace_nowrap()
         .cursor_pointer()
         .when(open, |d| d.bg(color(theme::HOVER)).text_color(color(theme::TEXT_BRIGHT)))
         .hover(|s| s.bg(color(theme::HOVER)).text_color(color(theme::TEXT)))
@@ -144,6 +147,7 @@ pub fn action_button(
         .px(px(12.))
         .h(px(30.))
         .rounded(px(6.))
+        .whitespace_nowrap()
         .text_size(theme::UI_TEXT)
         .font_weight(FontWeight::MEDIUM)
         .cursor_pointer()
@@ -188,6 +192,7 @@ pub fn badge(glyph: Option<Icon>, label: impl Into<SharedString>, fg: u32, bg: u
         .px(px(6.))
         .h(px(20.))
         .rounded(px(5.))
+        .whitespace_nowrap()
         .bg(color(bg))
         .when_some(border, |d, b| d.border_1().border_color(color(b)))
         .text_size(px(11.))
@@ -202,8 +207,9 @@ pub fn toast(id: usize, message: SharedString, accent: u32) -> impl IntoElement 
     enter(
         div()
             .flex()
-            .items_center()
+            .items_start()
             .gap(px(8.))
+            .max_w(px(420.))
             .px(px(12.))
             .py(px(8.))
             .rounded(px(8.))
@@ -212,9 +218,10 @@ pub fn toast(id: usize, message: SharedString, accent: u32) -> impl IntoElement 
             .border_color(color(theme::BORDER_STRONG))
             .shadow_lg()
             .text_size(theme::UI_SMALL)
+            .line_height(px(17.))
             .text_color(color(theme::TEXT_BRIGHT))
-            .child(icon(Icon::Check, color(accent)).size(px(13.)))
-            .child(message),
+            .child(div().pt(px(2.)).flex_none().child(icon(Icon::Check, color(accent)).size(px(13.))))
+            .child(div().flex_1().min_w_0().child(message)),
         ("toast", id),
         8.,
     )

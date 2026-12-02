@@ -22,6 +22,7 @@ use rcd_core::controller::RemoteSession;
 
 use crate::icons::{icon, Icon};
 use crate::theme::{self, color};
+use crate::ui::{action_button, ButtonVariant};
 
 const FONT_SIZE: Pixels = px(13.5);
 const LINE_HEIGHT: Pixels = px(19.);
@@ -597,6 +598,7 @@ impl Render for TerminalView {
                         .flex_none()
                         .items_center()
                         .justify_between()
+                        .gap(px(8.))
                         .px(px(12.))
                         .h(px(34.))
                         .bg(color(theme::WARNING_BG))
@@ -604,24 +606,18 @@ impl Render for TerminalView {
                         .border_color(color(theme::BORDER))
                         .text_size(theme::UI_SMALL)
                         .text_color(color(theme::TEXT))
-                        .child("O shell remoto foi encerrado.")
+                        .child(div().flex_1().min_w_0().truncate().child("O shell remoto foi encerrado."))
                         .child(
-                            div()
-                                .id("restart-terminal")
-                                .flex()
-                                .items_center()
-                                .gap(px(5.))
-                                .px(px(10.))
-                                .h(px(24.))
-                                .rounded(px(5.))
-                                .bg(color(theme::ACCENT))
-                                .text_color(color(0x1b1d22))
-                                .font_weight(FontWeight::MEDIUM)
-                                .cursor_pointer()
-                                .hover(|s| s.opacity(0.9))
-                                .child(icon(Icon::Refresh, color(0x1b1d22)).size(px(12.)))
-                                .child("Reiniciar terminal")
-                                .on_click(cx.listener(|this, _, window, cx| this.restart(window, cx))),
+                            action_button(
+                                "restart-terminal",
+                                Some(Icon::Refresh),
+                                "Reiniciar terminal",
+                                ButtonVariant::Primary,
+                            )
+                            .h(px(24.))
+                            .px(px(10.))
+                            .text_size(theme::UI_SMALL)
+                            .on_click(cx.listener(|this, _, window, cx| this.restart(window, cx))),
                         ),
                 )
             })
@@ -699,6 +695,7 @@ impl Render for TerminalView {
                                 .px(px(10.))
                                 .h(px(26.))
                                 .rounded(px(13.))
+                                .whitespace_nowrap()
                                 .bg(color(theme::ELEVATED))
                                 .border_1()
                                 .border_color(color(theme::BORDER_STRONG))
@@ -707,6 +704,7 @@ impl Render for TerminalView {
                                 .text_size(px(11.5))
                                 .text_color(color(theme::TEXT_BRIGHT))
                                 .hover(|s| s.bg(color(theme::HOVER_STRONG)))
+                                .active(|s| s.bg(color(theme::SELECTED)))
                                 .child(icon(Icon::ArrowDown, color(theme::ACCENT)).size(px(12.)))
                                 .child("Voltar ao fim")
                                 .on_click(cx.listener(|this, _, _, cx| {

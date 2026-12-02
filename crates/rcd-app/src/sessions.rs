@@ -13,8 +13,8 @@ use rcd_core::protocol::Image;
 use crate::icons::{icon, Icon};
 use crate::theme::{self, color};
 use crate::thread::{render_item, Thread};
-use crate::ui::{icon_button, spinner, tooltip};
-use crate::workspace::{bar, button, header_button, ConnectState, Workspace};
+use crate::ui::{action_button, icon_button, spinner, tooltip, ButtonVariant};
+use crate::workspace::{bar, header_button, ConnectState, Workspace};
 
 /// As many as Claude Desktop takes in one message; more and the API's per-image limits tighten.
 const MAX_ATTACHMENTS: usize = 20;
@@ -221,9 +221,12 @@ impl Workspace {
         });
         Some(
             div()
+                .id("composer-attachments")
                 .flex()
                 .flex_wrap()
                 .gap(px(6.))
+                .max_h(px(116.))
+                .overflow_y_scroll()
                 .children(chips)
                 .when(self.attaching > 0, |d| {
                     d.child(
@@ -352,6 +355,7 @@ impl Workspace {
                 .border_color(color(theme::BORDER))
                 .cursor_pointer()
                 .hover(|s| s.bg(color(theme::HOVER)).border_color(color(theme::BORDER_STRONG)))
+                .active(|s| s.bg(color(theme::SELECTED)))
                 .tooltip(tooltip("Ver a conversa"))
                 .on_click(cx.listener(move |this, _, _, cx| this.open_saved_session(&open_id, cx)))
                 .child(icon(Icon::History, color(theme::ACCENT)).size(px(15.)))
@@ -388,6 +392,7 @@ impl Workspace {
                 .child(
                     icon_button(("delete-session", i), Icon::Trash, false)
                         .tooltip(tooltip("Apagar esta conversa"))
+                        .hover(|s| s.bg(color(theme::REMOVED_BG)))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
                             this.delete_saved_session(&delete_id, cx);
@@ -423,13 +428,21 @@ impl Workspace {
             .when(total > SESSIONS_SHOWN, |d| {
                 let all = self.show_all_sessions;
                 d.child(
-                    header_button("toggle-all-sessions", if all { Icon::ChevronUp } else { Icon::ChevronDown }, {
+                    action_button(
+                        "toggle-all-sessions",
+                        Some(if all { Icon::ChevronUp } else { Icon::ChevronDown }),
                         if all {
                             "Mostrar menos".to_string()
                         } else {
                             format!("Mostrar todas ({total})")
-                        }
-                    })
+                        },
+                        ButtonVariant::Secondary,
+                    )
+                    .w_full()
+                    .h(px(28.))
+                    .bg(color(theme::BG))
+                    .border_color(color(theme::BORDER))
+                    .text_size(theme::UI_SMALL)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.show_all_sessions = !this.show_all_sessions;
                         cx.notify();
@@ -488,7 +501,7 @@ impl Workspace {
                     .child("Conectando…")
                     .into_any_element()
             } else {
-                button("history-resume", "Retomar", true)
+                action_button("history-resume", Some(Icon::Plug), "Retomar", ButtonVariant::Primary)
                     .tooltip(tooltip("Conectar a este computador e continuar a conversa"))
                     .on_click(cx.listener(move |this, _, window, cx| this.resume_saved_session(&id, window, cx)))
                     .into_any_element()

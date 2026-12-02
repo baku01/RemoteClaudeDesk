@@ -109,6 +109,8 @@ impl Workspace {
             .child(
                 div()
                     .flex()
+                    .flex_1()
+                    .min_w_0()
                     .flex_col()
                     .gap(px(2.))
                     .child(
@@ -193,6 +195,7 @@ impl Workspace {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .flex_none()
                     .items_center()
                     .gap(px(8.))
@@ -236,6 +239,7 @@ impl Workspace {
             .children(self.permission_issues.iter().enumerate().map(|(i, issue)| {
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap(px(12.))
                     .px(px(12.))
@@ -251,7 +255,7 @@ impl Workspace {
                             .flex_col()
                             .gap(px(2.))
                             .flex_1()
-                            .min_w_0()
+                            .min_w(px(200.))
                             .child(
                                 div()
                                     .font_weight(FontWeight::MEDIUM)
@@ -286,9 +290,12 @@ impl Workspace {
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap(px(8.))
                     .child(section_title("Receber acesso"))
                     .child(
                         div()
+                            .max_w(px(180.))
+                            .truncate()
                             .px(px(7.))
                             .py(px(2.))
                             .rounded(px(4.))
@@ -304,6 +311,7 @@ impl Workspace {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap(px(12.))
@@ -315,9 +323,10 @@ impl Workspace {
                     .border_color(color(theme::BORDER))
                     .child(
                         div()
+                            .min_w_0()
                             .font_family(theme::code_family())
-                            .text_size(px(28.))
-                            .line_height(px(34.))
+                            .text_size(px(26.))
+                            .line_height(px(32.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(color(theme::TEXT_BRIGHT))
                             .child(SelectableText::new(id_sel_key, formatted_id, self.selection.clone()).nowrap()),
@@ -343,6 +352,8 @@ impl Workspace {
                     }))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .text_size(theme::UI_SMALL)
                             .text_color(color(theme::MUTED))
                             .child(if self.hosting.is_some() {
@@ -381,6 +392,7 @@ impl Workspace {
                             .items_center()
                             .flex_1()
                             .min_w_0()
+                            .overflow_hidden()
                             .h(px(38.))
                             .px(px(12.))
                             .rounded(px(6.))
@@ -566,11 +578,13 @@ impl Workspace {
                 .id(id)
                 .flex()
                 .flex_1()
+                .min_w_0()
+                .overflow_hidden()
                 .items_center()
                 .justify_center()
                 .gap(px(6.))
                 .h(px(28.))
-                .px(px(10.))
+                .px(px(8.))
                 .rounded(px(5.))
                 .cursor_pointer()
                 .text_size(theme::UI_SMALL)
@@ -586,8 +600,9 @@ impl Workspace {
                         .hover(|s| s.bg(color(theme::HOVER)).text_color(color(theme::TEXT)))
                         .active(|s| s.bg(color(theme::SELECTED)))
                 })
+                .tooltip(tooltip(label))
                 .child(icon(glyph, color(if on { theme::ACCENT } else { theme::MUTED })).size(px(12.)))
-                .child(label)
+                .child(div().min_w_0().truncate().child(label))
                 .on_click(cx.listener(move |this, _, _, cx| this.set_backend(backend, cx)))
         };
         card()
@@ -602,6 +617,8 @@ impl Workspace {
                     .child(
                         div()
                             .flex()
+                            .flex_1()
+                            .min_w_0()
                             .items_center()
                             .gap(px(8.))
                             .child(if checking {
@@ -611,6 +628,9 @@ impl Workspace {
                             })
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
                                     .text_size(theme::UI_TEXT)
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(color(theme::TEXT_BRIGHT))
@@ -645,12 +665,12 @@ impl Workspace {
                     .flex()
                     .flex_wrap()
                     .items_center()
-                    .gap(px(10.))
+                    .gap(px(8.))
                     .text_size(px(12.))
                     .text_color(color(theme::MUTED))
-                    .child(div().font_family(theme::code_family()).child(config.base_url.clone()))
+                    .child(div().min_w_0().truncate().font_family(theme::code_family()).child(config.base_url.clone()))
                     .child("·")
-                    .child(format!("{} ({})", MODELS[self.model_ix], EFFORTS[self.effort_ix])),
+                    .child(div().min_w_0().truncate().child(format!("{} ({})", MODELS[self.model_ix], EFFORTS[self.effort_ix]))),
             )
             .child(hint(if api {
                 "Cobrado por token na sua conta da Anthropic. O histórico vai com cache automático (relido a 10% do preço), resultados grandes são cortados em ~12 mil tokens e só as 3 capturas de tela mais recentes ficam na conversa."
@@ -691,6 +711,8 @@ impl Workspace {
                         .gap(px(6.))
                         .child(
                             div()
+                                .flex_none()
+                                .whitespace_nowrap()
                                 .text_size(theme::UI_SMALL)
                                 .text_color(color(theme::MUTED))
                                 .child("Chave salva"),
@@ -759,12 +781,14 @@ impl Workspace {
                     )
                     .child(
                         button("api-key-save", "Salvar", typed)
-                            .when(!typed, |b| b.opacity(0.5).cursor_default())
-                            .on_click(cx.listener(|this, _, _, cx| this.save_api_key(cx))),
+                            .h(px(32.))
+                            .when(!typed, |b| b.opacity(0.45).cursor_default())
+                            .when(typed, |b| b.on_click(cx.listener(|this, _, _, cx| this.save_api_key(cx)))),
                     )
                     .when(self.editing_api_key, |d| {
                         d.child(
                             button("api-key-cancel", "Cancelar", false)
+                                .h(px(32.))
                                 .on_click(cx.listener(|this, _, window, cx| this.edit_api_key(false, window, cx))),
                         )
                     }),

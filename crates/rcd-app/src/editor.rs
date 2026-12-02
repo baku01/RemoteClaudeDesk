@@ -756,6 +756,7 @@ impl Workspace {
             .gap(px(6.))
             .h(px(36.))
             .px(px(12.))
+            .overflow_hidden()
             .bg(color(theme::BAR))
             .border_b_1()
             .border_color(color(theme::BORDER))
@@ -763,35 +764,48 @@ impl Workspace {
                 div()
                     .id("find-input-box")
                     .flex()
+                    .flex_1()
                     .items_center()
                     .gap(px(6.))
-                    .w(px(260.))
+                    .min_w(px(100.))
+                    .max_w(px(260.))
+                    .overflow_hidden()
                     .h(px(26.))
                     .px(px(8.))
                     .rounded(px(5.))
                     .bg(color(theme::BG))
                     .border_1()
                     .border_color(color(if focused { theme::FOCUS_BORDER } else { theme::BORDER }))
+                    .cursor_text()
+                    .on_click(cx.listener(|this, _, window, cx| this.find.field.update(cx, |f, _| f.focus(window))))
                     .child(icon(Icon::Search, color(theme::DIM)).size(px(12.)))
-                    .child(div().flex_1().min_w_0().child(self.find.field.clone())),
+                    .child(div().flex_1().min_w_0().overflow_hidden().child(self.find.field.clone())),
             )
             .child(
                 div()
                     .id("find-case")
                     .flex()
+                    .flex_none()
                     .items_center()
                     .justify_center()
                     .h(px(24.))
                     .px(px(6.))
                     .rounded(px(5.))
+                    .border_1()
                     .cursor_pointer()
                     .font_family(theme::code_family())
                     .text_size(px(11.5))
-                    .when(case, |d| d.bg(color(theme::HOVER_STRONG)).text_color(color(theme::ACCENT)))
+                    .when(case, |d| {
+                        d.bg(color(theme::HOVER_STRONG))
+                            .border_color(color(theme::ACCENT))
+                            .text_color(color(theme::ACCENT))
+                    })
                     .when(!case, |d| {
-                        d.text_color(color(theme::MUTED))
+                        d.border_color(color(theme::BORDER))
+                            .text_color(color(theme::MUTED))
                             .hover(|s| s.bg(color(theme::HOVER)).text_color(color(theme::TEXT)))
                     })
+                    .active(|s| s.bg(color(theme::SELECTED)))
                     .tooltip(tooltip("Diferenciar maiúsculas/minúsculas"))
                     .child("Aa")
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_find_case(cx))),
@@ -799,6 +813,8 @@ impl Workspace {
             .when(!counter.is_empty(), |d| {
                 d.child(
                     div()
+                        .flex_none()
+                        .whitespace_nowrap()
                         .px(px(4.))
                         .text_size(px(12.))
                         .text_color(color(if total == 0 { theme::RED } else { theme::MUTED }))
@@ -815,7 +831,7 @@ impl Workspace {
                     .tooltip(tooltip("Próxima ocorrência (Enter)"))
                     .on_click(cx.listener(|this, _, _, cx| this.find_step(1, cx))),
             )
-            .child(div().flex_1())
+            .child(div().flex_1().min_w_0())
             .child(
                 icon_button("find-close", Icon::Close, false)
                     .tooltip(tooltip("Fechar busca (Esc)"))
@@ -861,8 +877,10 @@ impl Workspace {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
-                    .gap(px(14.))
+                    .justify_center()
+                    .gap(px(10.))
                     .pt(px(8.))
                     .text_size(px(11.5))
                     .text_color(color(theme::DIM))
@@ -1237,8 +1255,23 @@ fn empty_box(title: &str, hint: &str) -> gpui::Div {
         .justify_center()
         .gap(px(6.))
         .px(px(30.))
-        .child(div().text_size(px(14.)).text_color(color(theme::MUTED)).child(title.to_string()))
-        .child(div().text_size(px(12.)).text_color(color(theme::DIM)).child(hint.to_string()))
+        .child(
+            div()
+                .max_w(px(420.))
+                .text_center()
+                .text_size(px(14.))
+                .text_color(color(theme::MUTED))
+                .child(title.to_string()),
+        )
+        .child(
+            div()
+                .max_w(px(420.))
+                .text_center()
+                .text_size(px(12.))
+                .line_height(px(17.))
+                .text_color(color(theme::DIM))
+                .child(hint.to_string()),
+        )
 }
 
 #[cfg(test)]

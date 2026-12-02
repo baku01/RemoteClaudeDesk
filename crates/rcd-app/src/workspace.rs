@@ -1393,11 +1393,13 @@ pub fn header_button(id: &'static str, glyph: Icon, label: impl Into<SharedStrin
     div()
         .id(id)
         .flex()
+        .flex_none()
         .items_center()
         .gap(px(5.))
         .px(px(7.))
         .h(px(24.))
         .rounded(px(5.))
+        .whitespace_nowrap()
         .text_color(color(theme::MUTED))
         .hover(|s| s.bg(color(theme::HOVER)).text_color(color(theme::TEXT_BRIGHT)))
         .active(|s| s.bg(color(theme::SELECTED)))
@@ -1480,7 +1482,7 @@ impl Render for Workspace {
             .child(body)
             .child(status_bar)
             .when_some(self.lightbox.as_ref(), |d, (img, cap)| {
-                d.child(self.render_lightbox(img.clone(), cap.clone(), cx))
+                d.child(self.render_lightbox(img.clone(), cap.clone(), window, cx))
             })
             .when_some(self.incoming.as_ref(), |d, req| d.child(self.render_approval(req, cx)))
             .when_some(self.toast.as_ref(), |d, (id, msg, accent)| {
@@ -1582,7 +1584,8 @@ impl Workspace {
             })
     }
 
-    fn render_lightbox(&self, image: Arc<gpui::Image>, caption: SharedString, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_lightbox(&self, image: Arc<gpui::Image>, caption: SharedString, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let img_h = (window.viewport_size().height - px(140.)).clamp(px(200.), px(720.));
         div()
             .id("screenshot-lightbox")
             .absolute()
@@ -1591,7 +1594,7 @@ impl Workspace {
             .flex_col()
             .items_center()
             .justify_center()
-            .p(px(28.))
+            .p(px(24.))
             .bg(gpui::hsla(0., 0., 0., 0.78))
             .occlude()
             .on_click(cx.listener(|this, _, _, cx| this.close_lightbox(cx)))
@@ -1625,12 +1628,15 @@ impl Workspace {
                             .child(
                                 div()
                                     .flex()
+                                    .flex_1()
                                     .items_center()
                                     .gap(px(8.))
                                     .min_w_0()
                                     .child(icon(Icon::Camera, color(theme::ACCENT)).size(px(14.)))
                                     .child(
                                         div()
+                                            .flex_1()
+                                            .min_w_0()
                                             .truncate()
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(color(theme::TEXT_BRIGHT))
@@ -1647,7 +1653,7 @@ impl Workspace {
                         div()
                             .p(px(12.))
                             .bg(color(0x16181d))
-                            .child(gpui::img(image).w_full().h(px(640.)).object_fit(gpui::ObjectFit::Contain)),
+                            .child(gpui::img(image).w_full().h(img_h).object_fit(gpui::ObjectFit::Contain)),
                     ),
                 "lightbox-enter",
                 8.,
@@ -1765,11 +1771,16 @@ impl Workspace {
             .flex()
             .items_center()
             .justify_center()
+            .p(px(20.))
             .bg(gpui::hsla(0., 0., 0., 0.6))
             .occlude()
             .child(enter(
                 div()
-                    .w(px(468.))
+                    .id("approval-card")
+                    .w_full()
+                    .max_w(px(476.))
+                    .max_h_full()
+                    .overflow_y_scroll()
                     .flex()
                     .flex_col()
                     .gap(px(14.))
