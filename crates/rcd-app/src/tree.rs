@@ -1,5 +1,6 @@
 //! The right pane: the remote file tree, loaded one directory at a time, with live search
-//! filtering, folder disclosure chevrons, loading indicators, and collapse-all.
+//! filtering, folder disclosure chevrons, loading indicators, and collapse-all. Its rows also
+//! download and upload (see `transfers`): a button on hover, and files dropped on a folder.
 
 use std::collections::{HashMap, HashSet};
 
@@ -90,6 +91,22 @@ impl Tree {
             .map(|r| r.trim_start_matches(['/', '\\']))
             .filter(|r| !r.is_empty());
         rel.unwrap_or(path).replace('\\', "/")
+    }
+
+    /// Opens `dir`; whether it still has to be loaded.
+    pub fn expand(&mut self, dir: &str) -> bool {
+        let opened = self.expanded.insert(dir.to_string());
+        opened || !self.children.contains_key(dir)
+    }
+
+    /// The folder `path` is in (the root for anything at its top).
+    pub fn parent_of(&self, path: &str) -> String {
+        match path.trim_end_matches(['/', '\\']).rfind(['/', '\\']) {
+            Some(0) => path[..1].to_string(),
+            Some(i) if path[..i].ends_with(':') => path[..=i].to_string(),
+            Some(i) => path[..i].to_string(),
+            None => self.root.clone(),
+        }
     }
 
     pub fn collapse_all(&mut self) {
@@ -251,6 +268,15 @@ impl Workspace {
                     .child("Arquivos"),
             )
             .child(
+                icon_button("upload-tree", Icon::Upload, false)
+                    .tooltip(tooltip("Enviar arquivos para a pasta da sessão (ou arraste-os para uma pasta)"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(root) = this.remote().map(|r| r.tree.root.clone()) {
+                            this.pick_upload(root, cx);
+                        }
+                    })),
+            )
+            .child(
                 icon_button("collapse-tree", Icon::CollapseAll, false)
                     .tooltip(tooltip("Recolher todas as pastas"))
                     .on_click(cx.listener(|this, _, _, cx| this.collapse_tree(cx))),
@@ -325,9 +351,12 @@ impl Workspace {
             .to_string();
         let root_path = tree.root.clone();
 
+        // Before the rows, which hold on to `cx` until they are drawn.
+        let transfers = self.render_transfers(cx);
+        let drop_root = root_path.clone();
         let rows = tree.rows(&filter_text);
         let no_matches = !filter_text.trim().is_empty() && rows.is_empty();
-        let rendered_rows = rows.into_iter().map(|row| match row {
+        let rendered_rows = rows.into_iter().enumerate().map(|(row_ix, row)| match row {
             RowKind::Entry {
                 path,
                 name,
@@ -339,6 +368,10 @@ impl Workspace {
                 let selected = tree.selected.as_deref() == Some(path.as_str());
                 let click_path = path.clone();
                 let tip_path = path.clone();
+                let download_path = path.clone();
+                // Dropped files go into the folder, or next to the file.
+                let drop_dir = if dir { path.clone() } else { tree.parent_of(&path) };
+                let upload_dir = path.clone();
                 let glyph = match (dir, open) {
                     (true, true) => Icon::FolderOpen,
                     (true, false) => Icon::Folder,
@@ -386,6 +419,35 @@ impl Workspace {
                             .text_color(color(if selected { theme::TEXT_BRIGHT } else { theme::TEXT }))
                             .child(name),
                     )
+                    .group("tree-row")
+                    .when(dir, |d| {
+                        d.child(
+                            row_action(("upload-row", row_ix), Icon::Upload)
+                                .tooltip(tooltip("Enviar arquivos para esta pasta"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.pick_upload(upload_dir.clone(), cx);
+                                })),
+                        )
+                    })
+                    .child(
+                        row_action(("download-row", row_ix), Icon::Download)
+                            .tooltip(tooltip(if dir {
+                                "Baixar a pasta para Downloads"
+                            } else {
+                                "Baixar para Downloads"
+                            }))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.download_remote(download_path.clone(), cx);
+                            })),
+                    )
+                    .drag_over::<gpui::ExternalPaths>(|style, _, _, _| {
+                        style.bg(color(theme::SELECTED)).text_color(color(theme::TEXT_BRIGHT))
+                    })
+                    .on_drop(cx.listener(move |this, paths: &gpui::ExternalPaths, _, cx| {
+                        this.upload_to(drop_dir.clone(), paths.paths().to_vec(), cx);
+                    }))
                     .on_click(cx.listener(move |this, _, _, cx| this.click_row(click_path.clone(), dir, cx)))
                     .into_any_element()
             }
@@ -403,42 +465,84 @@ impl Workspace {
                 .into_any_element(),
         });
 
-        pane.child(header).child(filter_bar).child(
-            div()
-                .id("tree")
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .py(px(4.))
-                .text_size(theme::UI_TEXT)
-                .child(
-                    div()
-                        .id("tree-root")
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .h(theme::TREE_ROW)
-                        .px(px(10.))
-                        .tooltip(tooltip(root_path))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(color(theme::TEXT_BRIGHT))
-                        .child(icon(Icon::FolderOpen, color(theme::ACCENT)).size(px(13.)))
-                        .child(div().flex_1().min_w_0().truncate().child(root_name))
-                        .when(root_loading, |d| d.child(spinner("root-load", px(11.), theme::ACCENT))),
-                )
-                .children(rendered_rows)
-                .when(no_matches, |d| {
-                    d.child(
+        pane.child(header)
+            .child(filter_bar)
+            .child(
+                div()
+                    .id("tree")
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .py(px(4.))
+                    .text_size(theme::UI_TEXT)
+                    // Dropped anywhere else in the tree: into the session folder.
+                    .drag_over::<gpui::ExternalPaths>(|style, _, _, _| style.bg(color(theme::HOVER)))
+                    .on_drop(cx.listener(move |this, paths: &gpui::ExternalPaths, _, cx| {
+                        this.upload_to(drop_root.clone(), paths.paths().to_vec(), cx);
+                    }))
+                    .child(
                         div()
-                            .px(px(12.))
-                            .py(px(12.))
-                            .text_size(theme::UI_SMALL)
-                            .text_color(color(theme::DIM))
-                            .child("Nenhum arquivo carregado corresponde ao filtro."),
+                            .id("tree-root")
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .h(theme::TREE_ROW)
+                            .px(px(10.))
+                            .tooltip(tooltip(root_path))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(color(theme::TEXT_BRIGHT))
+                            .child(icon(Icon::FolderOpen, color(theme::ACCENT)).size(px(13.)))
+                            .child(div().flex_1().min_w_0().truncate().child(root_name))
+                            .when(root_loading, |d| d.child(spinner("root-load", px(11.), theme::ACCENT))),
                     )
-                }),
-        )
+                    .children(rendered_rows)
+                    .when(no_matches, |d| {
+                        d.child(
+                            div()
+                                .px(px(12.))
+                                .py(px(12.))
+                                .text_size(theme::UI_SMALL)
+                                .text_color(color(theme::DIM))
+                                .child("Nenhum arquivo carregado corresponde ao filtro."),
+                        )
+                    }),
+            )
+            .when_some(transfers, |pane, list| pane.child(list))
+    }
+}
+
+/// A small button at the end of a row, shown while the row is hovered.
+fn row_action(id: (&'static str, usize), glyph: Icon) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(20.))
+        .rounded(px(4.))
+        .cursor_pointer()
+        .invisible()
+        .group_hover("tree-row", |s| s.visible())
+        .hover(|s| s.bg(color(theme::HOVER_STRONG)))
+        .active(|s| s.bg(color(theme::SELECTED)))
+        .child(icon(glyph, color(theme::MUTED)).size(px(12.)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Tree;
+
+    #[test]
+    fn parents_of_paths_on_either_os() {
+        let unix = Tree::new("/home/u/proj".into(), false);
+        assert_eq!(unix.parent_of("/home/u/proj/src/main.rs"), "/home/u/proj/src");
+        assert_eq!(unix.parent_of("/etc"), "/");
+        let windows = Tree::new("C:\\work".into(), true);
+        assert_eq!(windows.parent_of("C:\\work\\a.txt"), "C:\\work");
+        assert_eq!(windows.parent_of("C:\\a.txt"), "C:\\");
+        assert_eq!(windows.parent_of("a.txt"), "C:\\work");
     }
 }

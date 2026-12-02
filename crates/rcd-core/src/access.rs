@@ -107,6 +107,11 @@ fn writable(path: &Path, access: Access, root: &Path) -> Result<(), String> {
     }
 }
 
+/// Whether a file may be written at `path` (resolved) under `access`: the file tree's uploads.
+pub fn may_write(path: &Path, access: Access, root: &Path) -> Result<(), String> {
+    writable(path, access, root)
+}
+
 /// Where `WorkspaceWrite` may write: the session folder and the temporary folder, resolved.
 pub fn writable_roots(root: &Path) -> Vec<PathBuf> {
     [root.to_path_buf(), std::env::temp_dir()]

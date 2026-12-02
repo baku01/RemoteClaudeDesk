@@ -22,7 +22,7 @@ use crate::protocol::{read_frame, write_frame, HostInfo, Message, PROTOCOL_VERSI
 use crate::pty::Pty;
 use crate::screen::Screen;
 use crate::tools::Outcome;
-use crate::{identity, tools};
+use crate::{identity, tools, transfer};
 
 /// How long a connection request waits for the host's user before it is rejected.
 pub const APPROVAL_TIMEOUT: Duration = Duration::from_secs(120);
@@ -367,6 +367,10 @@ async fn session(
     });
 
     let mut pty: Option<Pty> = None;
+    // File transfers, each on a stream the controller opens (see `transfer`); aborted when the
+    // session ends, so nothing keeps arriving or leaving after "Encerrar".
+    let mut transfers = tokio::task::JoinSet::new();
+    let mut accepting = true;
     let activity = |id: u64, text: String, state: ActivityState| {
         let _ = events.send(HostEvent::Activity(Activity { id, text, state }));
     };
@@ -430,6 +434,14 @@ async fn session(
                 Ok(None) => break "o controlador desconectou".to_string(),
                 Err(e) => break format!("conexão perdida: {e:#}"),
             },
+            stream = conn.accept_bi(), if accepting => match stream {
+                Ok((send, recv)) => {
+                    while transfers.try_join_next().is_some() {}
+                    transfers.spawn(transfer_stream(send, recv, config.root.clone(), events.clone(), activity_ids.clone()));
+                }
+                // The connection is going away; the session stream reports why.
+                Err(_) => accepting = false,
+            },
             command = end.recv() => match command {
                 Some(HostCommand::StopScreen) => {
                     if screen_allowed.swap(false, Ordering::SeqCst) {
@@ -449,10 +461,39 @@ async fn session(
         }
     };
     drop(pty); // kills the shell
+    transfers.abort_all();
     drop(out_tx);
     // Let the goodbye (`Closed`) reach the controller; in-flight tool tasks hold senders, so
     // do not wait for them forever.
     let _ = tokio::time::timeout(Duration::from_secs(2), writer).await;
     let _ = events.send(HostEvent::SessionEnded { reason });
     Ok(())
+}
+
+/// One transfer stream: its request, answered and shown in the activity log.
+async fn transfer_stream(
+    mut send: quinn::SendStream,
+    mut recv: quinn::RecvStream,
+    root: PathBuf,
+    events: mpsc::UnboundedSender<HostEvent>,
+    activity_ids: Arc<AtomicU64>,
+) {
+    let Ok(Ok(request)) = tokio::time::timeout(HELLO_TIMEOUT, transfer::read_request(&mut recv)).await else {
+        return;
+    };
+    let id = activity_ids.fetch_add(1, Ordering::Relaxed);
+    let text = request.summary();
+    let _ = events.send(HostEvent::Activity(Activity {
+        id,
+        text: text.clone(),
+        state: ActivityState::Running,
+    }));
+    let result = transfer::serve(request, &mut recv, &mut send, &root).await;
+    let _ = send.finish();
+    let state = if result.is_ok() {
+        ActivityState::Done
+    } else {
+        ActivityState::Failed
+    };
+    let _ = events.send(HostEvent::Activity(Activity { id, text, state }));
 }

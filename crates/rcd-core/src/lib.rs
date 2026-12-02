@@ -21,4 +21,5 @@ pub mod pty;
 pub mod screen;
 pub mod search;
 pub mod tools;
+pub mod transfer;
 pub mod update;

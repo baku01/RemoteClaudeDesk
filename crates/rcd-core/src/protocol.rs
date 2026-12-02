@@ -12,8 +12,8 @@ pub use crate::access::Access;
 
 /// 2: QUIC with device keys instead of plain TCP. 3: screen control (`Op::Screen*`, images in
 /// responses, `HostInfo::screen`). 4: `open`/`move` screen actions, the access mode on every
-/// request, search and Office ops.
-pub const PROTOCOL_VERSION: u32 = 4;
+/// request, search and Office ops. 5: file transfers on streams of their own (`transfer`).
+pub const PROTOCOL_VERSION: u32 = 5;
 /// UDP port for sessions (QUIC) and NAT traversal; any free port if it is taken.
 pub const DEFAULT_PORT: u16 = 47800;
 /// UDP port the host answers LAN discovery on ("who has ID X?").
