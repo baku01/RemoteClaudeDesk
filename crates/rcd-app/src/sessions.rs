@@ -568,7 +568,7 @@ mod tests {
 
     #[test]
     fn dates_read_relative_to_now() {
-        let now = 10_000_000;
+        let now = 100_000_000;
         assert_eq!(when_label(now, now), "agora");
         assert_eq!(when_label(now - 5 * 60, now), "há 5 min");
         assert_eq!(when_label(now - 3 * 3600, now), "há 3 h");
