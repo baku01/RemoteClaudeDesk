@@ -604,7 +604,7 @@ impl Inner {
                     permite o RemoteClaudeDesk (no Windows, em redes privadas)."
                 .into();
         };
-        match (ours, remote.nat) {
+        let reason: String = match (ours, remote.nat) {
             (NatKind::Symmetric, NatKind::Symmetric) => {
                 "Os dois computadores estão atrás de NAT simétrico, e IPv6 não está disponível nos dois lados: \
                  conexão direta impossível entre essas duas redes. Tente com um dos lados em outra rede (por \
@@ -616,7 +616,17 @@ impl Inner {
             _ => "O computador foi encontrado, mas nenhum caminho direto abriu em 30 s. Um firewall pode estar \
                   bloqueando UDP em um dos lados."
                 .into(),
-        }
+        };
+        let status = self.status.borrow();
+        let their_v6 = remote
+            .candidates
+            .iter()
+            .any(|a| matches!(a.ip(), IpAddr::V6(v6) if is_global_v6(v6)));
+        format!(
+            "{reason}\n\nDiagnóstico: este computador: {}; o outro: {}.",
+            describe_side(ours, status.public_v4.map(|a| a.ip()), status.ipv6),
+            describe_side(remote.nat, remote.public_ip, their_v6),
+        )
     }
 
     /// Asks one STUN server, twice at most, what address our socket has.
@@ -634,6 +644,13 @@ impl Inner {
         }
         None
     }
+}
+
+/// One side of a failed attempt, for the error message: what NAT, which public IPv4, IPv6 or not.
+fn describe_side(nat: NatKind, public_ip: Option<IpAddr>, ipv6: bool) -> String {
+    let ip = public_ip.map_or("IPv4 público desconhecido".to_string(), |ip| format!("IPv4 {ip}"));
+    let v6 = if ipv6 { "com IPv6" } else { "sem IPv6" };
+    format!("{}, {ip}, {v6}", nat.label())
 }
 
 fn hex(bytes: &[u8]) -> String {
