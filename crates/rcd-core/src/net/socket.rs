@@ -4,15 +4,24 @@
 //! socket gets its own NAT mapping. Quinn reads the socket through `AsyncUdpSocket`, so this
 //! wrapper sits in between and takes out datagrams whose first byte has the two high bits
 //! clear (never QUIC, see `wire`), handing them to `side` instead.
+//!
+//! Sending must never wait on tokio's readiness alone. When a send hits a full buffer (macOS
+//! holds datagrams to unroutable IPv6 addresses on VPN interfaces until it fills), tokio marks
+//! the socket unwritable and waits for a kqueue event that may never come; from then on its
+//! `try_send` fails without even asking the system, and every sender on the socket, QUIC
+//! included, hangs for good. So a send tokio refuses is tried on the socket directly, and a
+//! wait for room also ends on a short timer.
 
 use std::fmt;
+use std::future::Future as _;
 use std::io::{self, IoSliceMut};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{ready, Context, Poll};
+use std::time::Duration;
 
-use quinn::udp::{RecvMeta, Transmit};
+use quinn::udp::{RecvMeta, Transmit, UdpSocketState};
 use quinn::{AsyncUdpSocket, Runtime as _, UdpPoller};
 use tokio::sync::mpsc;
 
@@ -20,8 +29,17 @@ use super::wire;
 
 pub type SideRx = mpsc::UnboundedReceiver<(Vec<u8>, SocketAddr)>;
 
+/// The longest a sender waits for room before trying again, should the readiness event not come.
+const SEND_RETRY: Duration = Duration::from_millis(10);
+/// `send_raw` gives up on a datagram after this many full-buffer waits (at most ~100 ms):
+/// probes and STUN repeat anyway.
+const RAW_SEND_TRIES: u32 = 10;
+
 pub struct MuxSocket {
     inner: Arc<dyn AsyncUdpSocket>,
+    /// The same socket, for sends that do not go through tokio's readiness.
+    sender: std::net::UdpSocket,
+    state: UdpSocketState,
     side: mpsc::UnboundedSender<(Vec<u8>, SocketAddr)>,
     dual_stack: bool,
 }
@@ -58,9 +76,20 @@ impl MuxSocket {
     /// Wraps `socket` (from `bind`) for quinn; our datagrams arrive on the returned receiver.
     pub fn new(socket: std::net::UdpSocket) -> io::Result<(Arc<Self>, SideRx)> {
         let dual_stack = socket.local_addr()?.is_ipv6();
+        let sender = socket.try_clone()?;
+        let state = UdpSocketState::new((&sender).into())?;
         let inner = quinn::TokioRuntime.wrap_udp_socket(socket)?;
         let (side, rx) = mpsc::unbounded_channel();
-        Ok((Arc::new(Self { inner, side, dual_stack }), rx))
+        Ok((
+            Arc::new(Self {
+                inner,
+                sender,
+                state,
+                side,
+                dual_stack,
+            }),
+            rx,
+        ))
     }
 
     /// Sends one of our datagrams (STUN, probe) from the shared socket.
@@ -74,15 +103,33 @@ impl MuxSocket {
             src_ip: None,
         };
         let mut poller = None::<Pin<Box<dyn UdpPoller>>>;
+        let mut tries = 0;
         loop {
-            match self.inner.try_send(&transmit) {
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    let p = poller.get_or_insert_with(|| self.inner.clone().create_io_poller());
+            match self.send(&transmit) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock && tries < RAW_SEND_TRIES => {
+                    tries += 1;
+                    let p = poller.get_or_insert_with(|| self.poller());
                     std::future::poll_fn(|cx| p.as_mut().poll_writable(cx)).await?;
                 }
                 other => return other,
             }
         }
+    }
+
+    /// Through tokio first; if it refuses, straight to the system, which knows whether the buffer
+    /// really is full. Other errors are dropped as UDP losses (quinn-udp logs them).
+    fn send(&self, transmit: &Transmit) -> io::Result<()> {
+        match self.inner.try_send(transmit) {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => self.state.send((&self.sender).into(), transmit),
+            other => other,
+        }
+    }
+
+    fn poller(&self) -> Pin<Box<dyn UdpPoller>> {
+        Box::pin(WritableOrSoon {
+            writable: self.inner.clone().create_io_poller(),
+            retry: Box::pin(tokio::time::sleep(SEND_RETRY)),
+        })
     }
 }
 
@@ -101,11 +148,11 @@ pub fn canonical(addr: SocketAddr) -> SocketAddr {
 
 impl AsyncUdpSocket for MuxSocket {
     fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
-        self.inner.clone().create_io_poller()
+        self.poller()
     }
 
     fn try_send(&self, transmit: &Transmit) -> io::Result<()> {
-        self.inner.try_send(transmit)
+        self.send(transmit)
     }
 
     fn poll_recv(&self, cx: &mut Context, bufs: &mut [IoSliceMut<'_>], meta: &mut [RecvMeta]) -> Poll<io::Result<usize>> {
@@ -140,5 +187,28 @@ impl AsyncUdpSocket for MuxSocket {
 
     fn may_fragment(&self) -> bool {
         self.inner.may_fragment()
+    }
+}
+
+/// The wait after a full send buffer: tokio's readiness event, or `SEND_RETRY` if that does not
+/// come first (see the module docs).
+#[derive(Debug)]
+struct WritableOrSoon {
+    writable: Pin<Box<dyn UdpPoller>>,
+    retry: Pin<Box<tokio::time::Sleep>>,
+}
+
+impl UdpPoller for WritableOrSoon {
+    fn poll_writable(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<io::Result<()>> {
+        let this = &mut *self;
+        let ready = match this.writable.as_mut().poll_writable(cx) {
+            Poll::Ready(result) => result,
+            Poll::Pending => {
+                ready!(this.retry.as_mut().poll(cx));
+                Ok(())
+            }
+        };
+        this.retry.as_mut().reset(tokio::time::Instant::now() + SEND_RETRY);
+        Poll::Ready(ready)
     }
 }

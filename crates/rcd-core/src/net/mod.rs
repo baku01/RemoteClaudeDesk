@@ -143,6 +143,30 @@ fn is_global_v6(ip: std::net::Ipv6Addr) -> bool {
     ip.segments()[0] & 0xe000 == 0x2000
 }
 
+/// The candidates worth probing from a computer with addresses `ours`. IPv6 needs one of ours
+/// in the same scope: a global one for global addresses, one in the same /48 for unique local
+/// ones (another site's are unreachable). Probing IPv6 without that is not just useless: macOS
+/// holds those datagrams on VPN interfaces until the socket's send buffer fills.
+fn routable(candidates: &[SocketAddr], ours: &[IpAddr]) -> Vec<SocketAddr> {
+    let our_v6: Vec<std::net::Ipv6Addr> = ours
+        .iter()
+        .filter_map(|ip| match ip {
+            IpAddr::V6(v6) => Some(*v6),
+            IpAddr::V4(_) => None,
+        })
+        .collect();
+    candidates
+        .iter()
+        .copied()
+        .filter(|c| match c.ip().to_canonical() {
+            IpAddr::V4(_) => true,
+            IpAddr::V6(v6) if is_global_v6(v6) => our_v6.iter().any(|o| is_global_v6(*o)),
+            IpAddr::V6(v6) if is_ula(v6) => our_v6.iter().any(|o| is_ula(*o) && o.segments()[..3] == v6.segments()[..3]),
+            IpAddr::V6(_) => false,
+        })
+        .collect()
+}
+
 /// 100.64.0.0/10, the carrier NAT range: "public" on the router, private on the internet.
 fn is_cgnat(ip: std::net::Ipv4Addr) -> bool {
     let [a, b, ..] = ip.octets();
@@ -557,13 +581,18 @@ impl Inner {
         opened: Option<mpsc::UnboundedSender<punch::Opened>>,
     ) {
         let (ours, theirs) = (self.nat(), remote.nat);
+        let our_ips = if self.dual_stack {
+            local_ips()
+        } else {
+            local_ips().into_iter().filter(IpAddr::is_ipv4).collect()
+        };
+        let targets = routable(&remote.candidates, &our_ips);
         let spray = theirs == NatKind::Symmetric && ours != NatKind::Symmetric && remote.public_ip.is_some();
         let hard = ours == NatKind::Symmetric && theirs != NatKind::Symmetric && remote.public_ip.is_some();
         netlog!(
             self,
-            "punch nonce={} ours={ours:?} theirs={theirs:?} probing {:?} for {}s{}{}",
+            "punch nonce={} ours={ours:?} theirs={theirs:?} probing {targets:?} for {}s{}{}",
             netlog::short(&nonce),
-            remote.candidates,
             punch::PUNCH_TIME.as_secs(),
             if spray {
                 ", spraying their ports (birthday, easy side)"
@@ -576,12 +605,7 @@ impl Inner {
                 ""
             },
         );
-        work.spawn(punch::probe(
-            self.socket.clone(),
-            remote.candidates.clone(),
-            nonce,
-            punch::PUNCH_TIME,
-        ));
+        work.spawn(punch::probe(self.socket.clone(), targets, nonce, punch::PUNCH_TIME));
         let Some(their_ip) = remote.public_ip else { return };
         let their_public = remote.candidates.iter().copied().find(|c| c.ip() == their_ip);
         if theirs == NatKind::Symmetric && ours != NatKind::Symmetric {
@@ -1094,6 +1118,25 @@ mod tests {
         let c = gather_candidates(47800, false, Some(sa("189.40.3.7:61000")), Some(natpmp), &ips);
         assert_eq!(c[..2], [sa("189.40.3.7:61000"), sa("189.40.3.7:47800")]);
         assert!(!c.iter().any(|a| a.is_ipv6()), "no IPv6 candidates without a dual-stack socket");
+    }
+
+    #[test]
+    fn routable_skips_ipv6_we_cannot_reach() {
+        // The Starlink host's record, seen from an IPv4-only computer.
+        let theirs = [
+            sa("[2803:9810:4077:ed10:62be:57b4:1153:2055]:47800"),
+            sa("179.238.115.127:13920"),
+            sa("[fd00:3265:925d:10:3eca:fc63:c687:c699]:47800"),
+            sa("192.168.1.49:47800"),
+        ];
+        let v4_only: Vec<IpAddr> = vec!["192.168.0.83".parse().unwrap(), "fe80::1".parse().unwrap()];
+        assert_eq!(routable(&theirs, &v4_only), vec![theirs[1], theirs[3]]);
+        let global: Vec<IpAddr> = vec!["2804:14c::1".parse().unwrap()];
+        assert_eq!(routable(&theirs, &global), vec![theirs[0], theirs[1], theirs[3]]);
+        let same_site: Vec<IpAddr> = vec!["fd00:3265:925d:20::5".parse().unwrap()];
+        assert_eq!(routable(&theirs, &same_site), vec![theirs[1], theirs[2], theirs[3]]);
+        let other_site: Vec<IpAddr> = vec!["fd12:3456:789a::5".parse().unwrap()];
+        assert_eq!(routable(&theirs, &other_site), vec![theirs[1], theirs[3]]);
     }
 
     #[test]
