@@ -24,6 +24,7 @@ async fn main() -> anyhow::Result<()> {
         port_mapping: false,
         discovery_port: Some(dport),
         host,
+        log: None,
     };
     let host_node = Node::start(Identity::generate(), net(true))?;
     let controller_node = Node::start(Identity::generate(), net(false))?;

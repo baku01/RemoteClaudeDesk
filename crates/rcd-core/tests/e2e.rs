@@ -46,6 +46,8 @@ fn config(host: bool, discovery_port: Option<u16>, dht: DhtMode, stun_servers: V
         port_mapping: false,
         discovery_port,
         host,
+        // RCD_E2E_NETLOG=<dir> keeps each side's network log there, for debugging a failure.
+        log: std::env::var_os("RCD_E2E_NETLOG").map(|d| std::path::PathBuf::from(d).join(if host { "host.log" } else { "controller.log" })),
     }
 }
 
