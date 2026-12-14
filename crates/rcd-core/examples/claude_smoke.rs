@@ -1,10 +1,10 @@
-//! End-to-end check against the real Claude Code proxy: a host on localhost (auto-accepted)
-//! in a temporary directory, and one prompt that makes Claude write and read a file there.
+//! End-to-end check against the real Claude: a host on localhost (auto-accepted) in a temporary
+//! directory, and two prompts that make Claude write and read a file there and then recall it.
 //!
-//!     cargo run -p rcd-core --example proxy_smoke [model]
+//!     cargo run -p rcd-core --example claude_smoke [model]
 //!
-//! Uses the proxy at RCD_PROXY_URL (default http://127.0.0.1:8788), so it spends a little of
-//! the Claude Code subscription.
+//! Uses the Claude Code CLI (`claude`, logged in), or the API with `RCD_BACKEND=anthropic` and
+//! `ANTHROPIC_API_KEY`, so it spends a little of the subscription or the key.
 
 use rcd_core::agent::{Agent, AgentConfig, AgentEvent};
 use rcd_core::controller;
@@ -71,6 +71,15 @@ async fn main() -> anyhow::Result<()> {
     agent
         .run_turn(
             "Use the write tool to create smoke.txt containing exactly the line `rcd ok`, then use the read tool on it, then reply with one short sentence.",
+            &[],
+            &session,
+            &tx,
+        )
+        .await?;
+    // The same conversation continues (the CLI keeps it in its session).
+    agent
+        .run_turn(
+            "What exact line did you write in smoke.txt? Answer with the line only.",
             &[],
             &session,
             &tx,

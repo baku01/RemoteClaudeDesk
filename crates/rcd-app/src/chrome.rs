@@ -296,19 +296,19 @@ impl Workspace {
                 )
             })
             .when(running, |d| d.child(spinner("running", px(13.), theme::ACCENT)))
-            .child(self.render_proxy_status(cx))
+            .child(self.render_claude_status(cx))
             .child(self.render_network_status())
             .child(self.render_update_status(cx))
     }
 
-    fn render_proxy_status(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_claude_status(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let config = self.claude_config();
         let api = config.backend == rcd_core::agent::Backend::Anthropic;
         let checking = self.claude_online.is_none() && (!api || config.api_key.is_some());
         let (dot, label) = match (api, self.claude_online) {
-            (false, Some(true)) => (theme::GREEN, "Proxy"),
-            (false, Some(false)) => (theme::RED, "Proxy offline"),
-            (false, None) => (theme::YELLOW, "Proxy…"),
+            (false, Some(true)) => (theme::GREEN, "Claude Code"),
+            (false, Some(false)) => (theme::RED, "Sem Claude Code"),
+            (false, None) => (theme::YELLOW, "Claude Code…"),
             (true, _) if config.api_key.is_none() => (theme::YELLOW, "API sem chave"),
             (true, Some(true)) => (theme::GREEN, "API"),
             (true, Some(false)) => (theme::RED, "API indisponível"),
@@ -319,10 +319,16 @@ impl Workspace {
                 "API da Anthropic em {} (cobrança por token). Clique para testar a chave.",
                 config.base_url
             )
+        } else if self.claude_online == Some(false) {
+            "Claude Code CLI (`claude`) não encontrado. Instale-o e entre na sua conta; clique para procurar de novo.".to_string()
         } else {
-            format!("Proxy do Claude Code em {}. Clique para testar novamente.", config.base_url)
+            let version = self.claude_version.as_deref().map(|v| format!(" {v}")).unwrap_or_default();
+            format!(
+                "Claude Code CLI{version} em {}, na sua conta do Claude. Clique para verificar de novo.",
+                config.base_url
+            )
         };
-        status_item("proxy-status", false)
+        status_item("claude-status", false)
             .tooltip(tooltip(tip))
             .child(if checking {
                 spinner("claude-status-spin", px(11.), theme::ACCENT).into_any_element()

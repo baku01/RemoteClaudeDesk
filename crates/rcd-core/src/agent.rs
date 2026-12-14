@@ -1,25 +1,17 @@
-//! The agent loop. RemoteClaudeDesk is the *harness* of the local Claude Code proxy
-//! (PluginClaudeCodeHarness `proxy.mjs`, an Anthropic Messages endpoint on 127.0.0.1:8788):
-//! Claude Code runs on this machine, under the user's own login, and every tool it calls is
-//! executed on the remote host through the accepted session.
+//! The agent loop. RemoteClaudeDesk is the *harness*: Claude runs on this machine, and every
+//! tool it calls is executed on the remote host through the accepted session.
 //!
-//! What the proxy expects from a harness, and why this module does it:
-//! - The full history is resent on every request, byte-for-byte as before; the proxy matches it
-//!   to its live Claude Code session (prompt cache) by fingerprint. So `messages` is only ever
-//!   appended to, and the system prompt and tool list never change within a conversation.
-//! - `stop_reason: "tool_use"` means: run the tools, send the results in the next request. The
-//!   proxy's handler stays blocked until then.
-//! - Large results come back compressed with a pointer to the original under
-//!   `~/.claude-code-proxy/originals/` on *this* machine; a `read` of that path is served
-//!   locally instead of on the host.
-//!
-//! The same loop can instead call the Anthropic API directly (`Backend::Anthropic`), billed per
-//! token to the user's API key. Nothing compresses for us there, so the request asks for
-//! automatic prompt caching (the whole history up to its newest block is cached, and each
-//! request reads the previous prefix at a tenth of the price), tool results are capped lower,
-//! and the thinking the proxy used to show is requested explicitly.
+//! Claude runs one of two ways:
+//! - `Backend::ClaudeCode` (the default): the Claude Code CLI (`claude`), on the user's own
+//!   Claude login. The CLI drives the conversation and calls our tools through an in-process
+//!   MCP server; see `cli`.
+//! - `Backend::Anthropic`: this loop calls the Messages API directly, billed per token to the
+//!   user's API key. The request asks for automatic prompt caching (the whole history up to its
+//!   newest block is cached, and each request reads the previous prefix at a tenth of the
+//!   price), tool results are capped, old screenshots are dropped from the history, and the
+//!   thinking summary is requested explicitly.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Result};
@@ -33,15 +25,14 @@ use crate::controller::RemoteSession;
 use crate::protocol::{HostInfo, Image, Op};
 use crate::tools::{self, Outcome};
 
-pub const DEFAULT_PROXY_URL: &str = "http://127.0.0.1:8788";
+pub mod cli;
+
 pub const ANTHROPIC_API_URL: &str = "https://api.anthropic.com";
 pub const DEFAULT_MODEL: &str = "claude-opus-5-5";
 /// Opus 5.5's own default on the API; `high` makes Claude think more on every request, and
 /// thinking is billed as output, the dearest token.
 pub const DEFAULT_EFFORT: &str = "medium";
 const MAX_TOKENS: u32 = 32_000;
-/// Through the proxy, which compresses large results itself (keeping the original).
-const MAX_RESULT_CHARS_PROXY: usize = 200_000;
 /// Straight to the API, where every character is paid for and then re-read from cache on every
 /// later request: about 12,000 tokens, close to Claude Code's own limits. The system prompt
 /// (`system_prompt`) states this number.
@@ -62,9 +53,11 @@ const PRUNED_SCREENSHOT: &str = "[Older image removed to save tokens. Take a new
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Backend {
-    /// The local Claude Code proxy, on the user's Claude subscription.
+    /// The Claude Code CLI (`claude`) on this machine, on the user's own Claude login. Settings
+    /// from before it chose the local proxy it replaced.
     #[default]
-    Proxy,
+    #[serde(alias = "proxy")]
+    ClaudeCode,
     /// The Anthropic Messages API, billed per token to the user's API key.
     Anthropic,
 }
@@ -85,7 +78,7 @@ impl ClaudeSettings {
         Ok(crate::identity::config_dir()?.join(SETTINGS_FILE))
     }
 
-    /// The saved settings, or the defaults (the proxy) when there are none.
+    /// The saved settings, or the defaults (the Claude Code CLI) when there are none.
     pub fn load() -> Self {
         Self::path()
             .ok()
@@ -134,9 +127,9 @@ impl ClaudeSettings {
 #[derive(Debug, Clone)]
 pub struct AgentConfig {
     pub backend: Backend,
-    /// Base URL of the proxy or the API; `/v1/messages` is appended.
+    /// Base URL of the API (`/v1/messages` is appended), or where the Claude Code CLI was found.
     pub base_url: String,
-    /// The API key (`Backend::Anthropic`), or the proxy's `CLAUDE_PROXY_TOKEN` if it sets one.
+    /// The API key (`Backend::Anthropic`).
     pub api_key: Option<String>,
     pub model: String,
     /// low | medium | high | xhigh | max
@@ -149,21 +142,18 @@ impl AgentConfig {
         Self::from_settings(&ClaudeSettings::default())
     }
 
-    /// The user's settings, overridden by the environment: `RCD_BACKEND` (`proxy` or
-    /// `anthropic`), `RCD_PROXY_URL`, `RCD_PROXY_TOKEN`, `ANTHROPIC_API_KEY` (when no key is
+    /// The user's settings, overridden by the environment: `RCD_BACKEND` (`cli` or
+    /// `anthropic`), `RCD_CLAUDE_PATH` (see `cli::locate`), `ANTHROPIC_API_KEY` (when no key is
     /// saved), `ANTHROPIC_BASE_URL`, `RCD_MODEL`, `RCD_EFFORT`.
     pub fn from_settings(settings: &ClaudeSettings) -> Self {
         let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
         let backend = match var("RCD_BACKEND").as_deref().map(str::trim) {
             Some("anthropic" | "api") => Backend::Anthropic,
-            Some("proxy") => Backend::Proxy,
+            Some("cli" | "claude" | "claude-code" | "claude_code") => Backend::ClaudeCode,
             _ => settings.backend,
         };
         let (base_url, api_key) = match backend {
-            Backend::Proxy => (
-                var("RCD_PROXY_URL").unwrap_or_else(|| DEFAULT_PROXY_URL.into()),
-                var("RCD_PROXY_TOKEN"),
-            ),
+            Backend::ClaudeCode => (cli::located().map_or_else(|| "claude".into(), |e| e.display()), None),
             Backend::Anthropic => (
                 var("ANTHROPIC_BASE_URL").unwrap_or_else(|| ANTHROPIC_API_URL.into()),
                 settings
@@ -184,16 +174,16 @@ impl AgentConfig {
 
     fn max_result_chars(&self) -> usize {
         match self.backend {
-            Backend::Proxy => MAX_RESULT_CHARS_PROXY,
             Backend::Anthropic => MAX_RESULT_CHARS_API,
+            Backend::ClaudeCode => cli::MAX_RESULT_CHARS,
         }
     }
 
     /// For error messages.
     fn service(&self) -> &'static str {
         match self.backend {
-            Backend::Proxy => "o proxy",
             Backend::Anthropic => "a API da Anthropic",
+            Backend::ClaudeCode => "o Claude Code CLI",
         }
     }
 }
@@ -239,7 +229,7 @@ pub enum AgentEvent {
         /// The screenshot Claude was given, if any.
         image: Option<crate::protocol::Image>,
     },
-    /// Tokens of one request (one per tool round), as the API or the proxy reported them.
+    /// Tokens of one request (one per tool round), as the API reported them.
     Usage(Usage),
 }
 
@@ -282,11 +272,11 @@ impl Usage {
     }
 }
 
-/// Whether Claude can be reached as configured, without spending tokens: the proxy answers, or
-/// the API accepts the key (listing models is free).
+/// Whether Claude can be reached as configured, without spending tokens: the CLI is installed
+/// and runs, or the API accepts the key (listing models is free).
 pub async fn check(config: &AgentConfig) -> bool {
     match config.backend {
-        Backend::Proxy => check_proxy(&config.base_url).await,
+        Backend::ClaudeCode => cli::version().await.is_some(),
         Backend::Anthropic => {
             let Some(key) = &config.api_key else { return false };
             let Ok(client) = reqwest::Client::builder().timeout(Duration::from_secs(5)).build() else {
@@ -302,16 +292,6 @@ pub async fn check(config: &AgentConfig) -> bool {
                 .is_ok_and(|r| r.status().is_success())
         }
     }
-}
-
-/// Lightweight check whether the local Claude Code proxy is reachable.
-async fn check_proxy(base_url: &str) -> bool {
-    let url = format!("{}/", base_url.trim_end_matches('/'));
-    let Ok(client) = reqwest::Client::builder().timeout(std::time::Duration::from_millis(1500)).build() else {
-        return false;
-    };
-    // Any HTTP response (even 404/401/405) proves the proxy server is listening.
-    client.get(url).send().await.is_ok()
 }
 
 /// Runs remote operations; implemented by `RemoteSession`, and by fakes in tests.
@@ -331,16 +311,22 @@ pub struct Agent {
     system: String,
     tools: Value,
     messages: Vec<Value>,
+    /// `Backend::ClaudeCode`: the running CLI, between turns.
+    cli: Option<cli::Process>,
+    /// `Backend::ClaudeCode`: the CLI's session holding this conversation.
+    cli_session: Option<String>,
 }
 
 impl Agent {
     pub fn new(config: AgentConfig, host: &HostInfo) -> Self {
         Self {
-            system: system_prompt(host, config.backend),
+            system: system_prompt(host),
             config,
             client: reqwest::Client::new(),
             tools: tool_definitions(host.screen),
             messages: Vec::new(),
+            cli: None,
+            cli_session: None,
         }
     }
 
@@ -348,8 +334,8 @@ impl Agent {
         &self.config
     }
 
-    /// Model and effort can change between turns; the proxy then continues or rebuilds its
-    /// session as it sees fit.
+    /// Model and effort can change between turns (the CLI is restarted with them, continuing
+    /// its session).
     pub fn set_model(&mut self, model: String, effort: Option<String>) {
         self.config.model = model;
         self.config.effort = effort;
@@ -358,6 +344,8 @@ impl Agent {
     /// Starts a fresh conversation on the same remote host.
     pub fn clear_history(&mut self) {
         self.messages.clear();
+        self.cli = None;
+        self.cli_session = None;
     }
 
     /// The conversation so far, in the Messages API's terms (what `history` saves).
@@ -369,6 +357,22 @@ impl Agent {
     /// is answered as interrupted before the next prompt.
     pub fn restore(&mut self, messages: Vec<Value>) {
         self.messages = messages;
+        self.cli = None;
+        self.cli_session = None;
+    }
+
+    /// `Backend::ClaudeCode`: the CLI session that holds this conversation (saved with it, see
+    /// `history`), so a reopened conversation continues there.
+    pub fn cli_session(&self) -> Option<&str> {
+        self.cli_session.as_deref()
+    }
+
+    /// After `restore`: the conversation's CLI session, if it had one.
+    pub fn set_cli_session(&mut self, session: Option<String>) {
+        if self.cli_session != session {
+            self.cli = None;
+        }
+        self.cli_session = session;
     }
 
     /// One user prompt, with the images attached to it, through every tool round, until Claude
@@ -383,6 +387,9 @@ impl Agent {
         runner: &dyn ToolRunner,
         events: &UnboundedSender<AgentEvent>,
     ) -> Result<()> {
+        if self.config.backend == Backend::ClaudeCode {
+            return self.run_turn_cli(prompt, images, runner, events).await;
+        }
         self.close_dangling_tool_calls();
         self.push_user_blocks(prompt_blocks(prompt, images));
         loop {
@@ -443,8 +450,8 @@ impl Agent {
     }
 
     /// API only: all but the newest `KEEP_SCREENSHOTS` screenshots become a short note, in
-    /// batches of `PRUNE_BATCH`. Through the proxy the history must stay byte-for-byte as sent
-    /// (it is how the proxy finds its session), so nothing is removed there.
+    /// batches of `PRUNE_BATCH` (so the cached prefix changes rarely). The CLI manages its own
+    /// context.
     fn prune_old_screenshots(&mut self) {
         if self.config.backend != Backend::Anthropic {
             return;
@@ -515,19 +522,16 @@ impl Agent {
             "messages": self.messages,
         });
         let model = self.config.model.as_str();
-        let direct = self.config.backend == Backend::Anthropic;
-        if let Some(effort) = self.config.effort.as_ref().filter(|_| !direct || effort_supported(model)) {
+        if let Some(effort) = self.config.effort.as_ref().filter(|_| effort_supported(model)) {
             body["output_config"] = json!({ "effort": effort });
         }
-        if direct {
-            // Automatic caching: everything up to the newest block is cached, and the next
-            // request (same system, tools and history, plus more) reads it at 10% of the price.
-            body["cache_control"] = json!({ "type": "ephemeral" });
-            // Claude 5 models think by default but hide it; ask for the summary the thread shows
-            // (billed the same). Older Opus and Sonnet 4.x think only when asked.
-            if adaptive_thinking(model) {
-                body["thinking"] = json!({ "type": "adaptive", "display": "summarized" });
-            }
+        // Automatic caching: everything up to the newest block is cached, and the next request
+        // (same system, tools and history, plus more) reads it at 10% of the price.
+        body["cache_control"] = json!({ "type": "ephemeral" });
+        // Claude 5 models think by default but hide it; ask for the summary the thread shows
+        // (billed the same). Older Opus and Sonnet 4.x think only when asked.
+        if adaptive_thinking(model) {
+            body["thinking"] = json!({ "type": "adaptive", "display": "summarized" });
         }
         body
     }
@@ -539,35 +543,24 @@ impl Agent {
             .post(&url)
             .header("anthropic-version", "2023-06-01")
             .json(&self.request_body());
-        match (self.config.backend, &self.config.api_key) {
-            (Backend::Anthropic, key) => req.header("x-api-key", key.as_deref().unwrap_or_default()),
-            (Backend::Proxy, Some(key)) => req.header("x-api-key", key).bearer_auth(key),
-            (Backend::Proxy, None) => req.header("x-api-key", "local"),
-        }
+        req.header("x-api-key", self.config.api_key.as_deref().unwrap_or_default())
     }
 
     /// One streamed request; returns the assistant content blocks and the stop reason.
     async fn request(&self, events: &UnboundedSender<AgentEvent>) -> Result<(Vec<Value>, String)> {
-        let direct = self.config.backend == Backend::Anthropic;
-        if direct && self.config.api_key.is_none() {
+        if self.config.api_key.is_none() {
             bail!("falta a chave da API da Anthropic: informe-a na tela inicial (Claude → API da Anthropic)");
         }
         let service = self.config.service();
         let mut attempt = 0;
         let resp = loop {
-            let resp = self.send().send().await.map_err(|e| match self.config.backend {
-                Backend::Proxy if e.is_connect() => anyhow!(
-                    "o proxy do Claude Code não está rodando em {} (inicie com `npm start` no PluginClaudeCodeHarness)",
-                    self.config.base_url
-                ),
-                _ => anyhow!("falha ao chamar {service}: {e}"),
-            })?;
+            let resp = self.send().send().await.map_err(|e| anyhow!("falha ao chamar {service}: {e}"))?;
             let status = resp.status();
             if status.is_success() {
                 break resp;
             }
             // Overloaded or rate limited: the API asks to come back shortly.
-            if direct && matches!(status.as_u16(), 429 | 500 | 502 | 503 | 504 | 529) && attempt < MAX_RETRIES {
+            if matches!(status.as_u16(), 429 | 500 | 502 | 503 | 504 | 529) && attempt < MAX_RETRIES {
                 let wait = resp
                     .headers()
                     .get("retry-after")
@@ -584,7 +577,7 @@ impl Agent {
                 .ok()
                 .and_then(|v| v["error"]["message"].as_str().map(String::from))
                 .unwrap_or(text);
-            if direct && status.as_u16() == 401 {
+            if status.as_u16() == 401 {
                 bail!("a API da Anthropic recusou a chave (401): {message}");
             }
             bail!("{service} respondeu {status}: {message}");
@@ -658,33 +651,10 @@ async fn run_tool(name: &str, input: &Value, runner: &dyn ToolRunner) -> Outcome
             return Outcome::err(format!("{e:#}"));
         }
     };
-    if let Op::Read { path, offset, limit } = &op {
-        if let Some(local) = local_proxy_original(path) {
-            return tools::read(&local, *offset, *limit).await;
-        }
-    }
     match runner.run(op).await {
         Ok(outcome) => outcome,
         Err(e) => Outcome::err(format!("{e:#}")),
     }
-}
-
-/// The proxy's copies of compressed results live on this machine, not on the host.
-fn local_proxy_original(path: &str) -> Option<PathBuf> {
-    let normalized = path.replace('\\', "/");
-    if !normalized.contains("/.claude-code-proxy/originals/") && !normalized.starts_with("~/.claude-code-proxy/originals/") {
-        return None;
-    }
-    let home = directories::BaseDirs::new()?.home_dir().to_path_buf();
-    let rel = normalized.split(".claude-code-proxy/originals/").nth(1)?;
-    let dir = std::env::var_os("CLAUDE_PROXY_CCR_DB")
-        .map(|db| Path::new(&db).parent().unwrap_or(Path::new(".")).join("originals"))
-        .unwrap_or_else(|| home.join(".claude-code-proxy").join("originals"));
-    // Only plain file names inside that directory.
-    if rel.contains('/') || rel.contains("..") {
-        return None;
-    }
-    Some(dir.join(rel))
 }
 
 /// Accumulates one streamed assistant message.
@@ -702,8 +672,16 @@ impl StreamedTurn {
         if data.is_empty() {
             return Ok(false);
         }
-        let v: Value = serde_json::from_str(data).map_err(|e| anyhow!("evento SSE inválido ({event}): {e}"))?;
-        let kind = v["type"].as_str().unwrap_or(event);
+        let mut v: Value = serde_json::from_str(data).map_err(|e| anyhow!("evento SSE inválido ({event}): {e}"))?;
+        if !v["type"].is_string() {
+            v["type"] = json!(event);
+        }
+        self.apply_value(&v, events)
+    }
+
+    /// One already-parsed stream event (the CLI's `stream_event`s carry them as JSON).
+    fn apply_value(&mut self, v: &Value, events: &UnboundedSender<AgentEvent>) -> Result<bool> {
+        let kind = v["type"].as_str().unwrap_or_default();
         match kind {
             "content_block_start" => {
                 let index = v["index"].as_u64().unwrap_or(0) as usize;
@@ -767,7 +745,7 @@ impl StreamedTurn {
                 self.usage.merge(&v["usage"]);
             }
             "message_stop" => return Ok(true),
-            "error" => bail!("{}", v["error"]["message"].as_str().unwrap_or(data)),
+            "error" => bail!("{}", v["error"]["message"].as_str().unwrap_or("erro no stream")),
             _ => {} // ping
         }
         Ok(false)
@@ -819,7 +797,7 @@ impl SseParser {
                 } else if let Some(v) = line.strip_prefix("data:") {
                     data.push(v.strip_prefix(' ').unwrap_or(v).to_string());
                 }
-                // ":" comments are the proxy's keepalives
+                // ":" comments are keepalives
             }
             if !event.is_empty() || !data.is_empty() {
                 out.push((event, data.join("\n")));
@@ -841,7 +819,7 @@ fn find_blank_line(buf: &[u8]) -> Option<(usize, usize)> {
     None
 }
 
-pub fn system_prompt(host: &HostInfo, backend: Backend) -> String {
+pub fn system_prompt(host: &HostInfo) -> String {
     format!(
         "You are Claude, working through RemoteClaudeDesk. You run on the user's machine, but every tool you have \
          acts on a REMOTE computer that its owner has allowed you to use:\n\n\
@@ -861,19 +839,10 @@ pub fn system_prompt(host: &HostInfo, backend: Backend) -> String {
          The person chooses an access mode (read only, changes in the working directory, or full access) and the \
          remote computer enforces it. When a tool is refused because of it, do not look for a way around: say what \
          you need and ask them to change the mode.\n\n\
-         {results}\n\n\
+         Tool results over 50,000 characters are cut in the middle, and every result stays in the \
+         conversation: read large files in parts (offset/limit) and filter command output (grep, Select-String, \
+         head) instead of printing everything.\n\n\
          Reply in the language the user writes in.{screen}",
-        results = match backend {
-            Backend::Proxy => {
-                "Files under ~/.claude-code-proxy/originals/ are on the user's machine, not the remote one: open them \
-                 only with the read tool."
-            }
-            Backend::Anthropic => {
-                "Tool results over 50,000 characters are cut in the middle, and every result stays in the \
-                 conversation: read large files in parts (offset/limit) and filter command output (grep, Select-String, \
-                 head) instead of printing everything."
-            }
-        },
         screen = if host.screen { SCREEN_PROMPT } else { "" },
         name = host.name,
         id = crate::identity::format_id(&host.id),
@@ -901,7 +870,7 @@ const SCREEN_PROMPT: &str = "\n\n\
     - The owner may be using the computer too; do not fight for the mouse, and stop if asked.";
 
 /// The tools offered to Claude: the screen ones only when the host allowed them. Names and
-/// formats follow DeepSeek Harness's, which the proxy knows how to compress (see `tools.rs`).
+/// formats follow DeepSeek Harness's (see `tools.rs`).
 pub fn tool_definitions(screen: bool) -> Value {
     let mut tools = file_tool_definitions();
     if screen {
@@ -1268,12 +1237,13 @@ mod tests {
         assert_eq!(first[0]["text"], "Screenshot", "the caption stays");
         assert_eq!(first[1], json!({ "type": "text", "text": PRUNED_SCREENSHOT }));
 
-        let mut proxy = agent(Backend::Proxy);
+        // The CLI keeps its own context; what is saved here stays whole.
+        let mut cli = agent(Backend::ClaudeCode);
         for n in 0..12 {
-            screenshot_round(&mut proxy, n);
+            screenshot_round(&mut cli, n);
         }
-        proxy.prune_old_screenshots();
-        assert_eq!(images(&proxy).len(), 12, "the proxy's history is never rewritten");
+        cli.prune_old_screenshots();
+        assert_eq!(images(&cli).len(), 12);
     }
 
     #[test]
@@ -1312,8 +1282,10 @@ mod tests {
         assert_eq!(settings.key_hint().as_deref(), Some("sk-ant-…WXYZ"));
         let json = serde_json::to_string(&settings).unwrap();
         assert_eq!(serde_json::from_str::<ClaudeSettings>(&json).unwrap(), settings);
-        // An empty or older file means the proxy, as before.
-        assert_eq!(serde_json::from_str::<ClaudeSettings>("{}").unwrap().backend, Backend::Proxy);
+        // An empty file means the CLI, and so does the local proxy it replaced.
+        assert_eq!(serde_json::from_str::<ClaudeSettings>("{}").unwrap().backend, Backend::ClaudeCode);
+        let old: ClaudeSettings = serde_json::from_str(r#"{"backend":"proxy","api_key":"k"}"#).unwrap();
+        assert_eq!((old.backend, old.api_key.as_deref()), (Backend::ClaudeCode, Some("k")));
     }
 
     #[test]
@@ -1332,14 +1304,6 @@ mod tests {
                 ("content_block_delta".to_string(), "{\"text\":\"olá\"}".to_string()),
             ]
         );
-    }
-
-    #[test]
-    fn originals_are_read_locally() {
-        assert!(local_proxy_original("/Users/x/.claude-code-proxy/originals/abc.txt").is_some());
-        assert!(local_proxy_original("~/.claude-code-proxy/originals/abc.txt").is_some());
-        assert!(local_proxy_original("~/.claude-code-proxy/originals/../secret").is_none());
-        assert!(local_proxy_original("src/main.rs").is_none());
     }
 
     #[test]

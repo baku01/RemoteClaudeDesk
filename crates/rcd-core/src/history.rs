@@ -47,6 +47,10 @@ pub struct SessionMeta {
     pub turns: u32,
     #[serde(default)]
     pub usage: Usage,
+    /// The Claude Code CLI's session holding this conversation (`Backend::ClaudeCode`), so it
+    /// continues there when reopened.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_session: Option<String>,
 }
 
 impl SessionMeta {
@@ -65,6 +69,7 @@ impl SessionMeta {
             updated_at: now,
             turns: 0,
             usage: Usage::default(),
+            cli_session: None,
         }
     }
 }

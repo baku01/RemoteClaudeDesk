@@ -1,6 +1,6 @@
 //! The home screen, shown while not connected: a clear 2-column dashboard separating
 //! "Receber acesso (Este computador)" from "Acessar outro computador", with selectable ID,
-//! recent computers, live verification code card, proxy readiness, and bounded activity log.
+//! recent computers, live verification code card, Claude readiness, and bounded activity log.
 
 use std::time::Duration;
 
@@ -550,26 +550,33 @@ impl Workspace {
             )
     }
 
-    /// Where Claude runs: the local Claude Code proxy (subscription) or the Anthropic API
-    /// (per-token billing on the user's key), and whether it answers.
+    /// Where Claude runs: the Claude Code CLI on this computer (the user's Claude login) or the
+    /// Anthropic API (per-token billing on the user's key), and whether it is ready.
     fn render_claude_card(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let config = self.claude_config();
         let api = config.backend == Backend::Anthropic;
         let has_key = config.api_key.is_some();
-        let (dot_color, status_text) = match (api, has_key, self.claude_online) {
-            (true, false, _) => (theme::YELLOW, "API da Anthropic: falta a chave"),
+        let (dot_color, status_text): (_, gpui::SharedString) = match (api, has_key, self.claude_online) {
+            (true, false, _) => (theme::YELLOW, "API da Anthropic: falta a chave".into()),
             (_, _, None) => (
                 theme::YELLOW,
                 if api {
                     "Verificando a chave…"
                 } else {
-                    "Verificando proxy local…"
+                    "Procurando o Claude Code…"
+                }
+                .into(),
+            ),
+            (false, _, Some(true)) => (
+                theme::GREEN,
+                match &self.claude_version {
+                    Some(v) => format!("Claude Code {v} pronto").into(),
+                    None => "Claude Code pronto".into(),
                 },
             ),
-            (false, _, Some(true)) => (theme::GREEN, "Proxy do Claude Code online"),
-            (false, _, Some(false)) => (theme::RED, "Proxy do Claude Code indisponível"),
-            (true, _, Some(true)) => (theme::GREEN, "API da Anthropic: chave aceita"),
-            (true, _, Some(false)) => (theme::RED, "API da Anthropic: chave recusada ou sem conexão"),
+            (false, _, Some(false)) => (theme::RED, "Claude Code não encontrado".into()),
+            (true, _, Some(true)) => (theme::GREEN, "API da Anthropic: chave aceita".into()),
+            (true, _, Some(false)) => (theme::RED, "API da Anthropic: chave recusada ou sem conexão".into()),
         };
         // `RCD_BACKEND` in the environment wins over the buttons.
         let forced = config.backend != self.claude.backend;
@@ -641,7 +648,7 @@ impl Workspace {
                     )
                     .child(
                         icon_button("recheck-claude", Icon::Refresh, false)
-                            .tooltip(tooltip(if api { "Testar a chave novamente" } else { "Testar conexão com o proxy novamente" }))
+                            .tooltip(tooltip(if api { "Testar a chave novamente" } else { "Procurar o Claude Code novamente" }))
                             .on_click(cx.listener(|this, _, _, cx| this.check_claude_status(cx))),
                     ),
             )
@@ -655,7 +662,7 @@ impl Workspace {
                     .bg(color(theme::BG))
                     .border_1()
                     .border_color(color(theme::BORDER))
-                    .child(choice("backend-proxy", Icon::Terminal, "Proxy do Claude Code", Backend::Proxy, cx))
+                    .child(choice("backend-cli", Icon::Terminal, "Claude Code CLI", Backend::ClaudeCode, cx))
                     .child(choice("backend-api", Icon::Key, "API da Anthropic", Backend::Anthropic, cx)),
             )
             .when(forced, |d| {
@@ -677,7 +684,7 @@ impl Workspace {
             .child(hint(if api {
                 "Cobrado por token na sua conta da Anthropic. O histórico vai com cache automático (relido a 10% do preço), resultados grandes são cortados em ~12 mil tokens e só as 3 capturas de tela mais recentes ficam na conversa."
             } else {
-                "Usa a sua assinatura do Claude pelo Claude Code; o proxy comprime resultados grandes."
+                "Usa o Claude Code instalado neste computador, com a sua conta do Claude. As ferramentas locais dele ficam desligadas: o Claude só age no computador remoto."
             }))
             .when(!api && self.claude_online == Some(false), |d| {
                 d.child(
@@ -685,7 +692,7 @@ impl Workspace {
                         .text_size(px(12.))
                         .line_height(px(17.))
                         .text_color(color(theme::DIM))
-                        .child("Para controlar outro computador, inicie o proxy local (PluginClaudeCodeHarness, `npm start`) ou use a API da Anthropic. Para apenas receber acesso, nenhum dos dois é necessário."),
+                        .child("Para controlar outro computador, instale o Claude Code (claude.com/claude-code) e entre na sua conta rodando `claude` num terminal, ou use a API da Anthropic. Para apenas receber acesso, nenhum dos dois é necessário."),
                 )
             })
     }

@@ -1,7 +1,5 @@
 //! The operations Claude runs on the host. Their output formats follow DeepSeek Harness's
-//! tools, because the local Claude Code proxy recognizes them: a whole-file `read` in this
-//! format is compressed into an outline with the original line numbers, repeated reads are
-//! deduplicated, and `edit`/`write`/windowed reads always reach the model exactly.
+//! tools (numbered lines for `read`, exact snippets for `edit`), which Claude handles well.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -438,6 +436,15 @@ fn login_env() -> Option<Vec<(String, String)>> {
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect();
     env.iter().any(|(k, _)| k == "PATH").then_some(env)
+}
+
+/// The login shell's environment (see `login_env`), read on first use. Blocks while the shell
+/// runs (up to 10 s): call it off the async threads.
+pub(crate) fn login_environment() -> Option<&'static [(String, String)]> {
+    if cfg!(windows) {
+        return None;
+    }
+    LOGIN_ENV.get_or_init(login_env).as_deref()
 }
 
 fn shell_command(command: &str, cwd: &Path, access: Access) -> tokio::process::Command {

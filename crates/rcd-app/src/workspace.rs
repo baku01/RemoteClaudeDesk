@@ -145,10 +145,13 @@ pub struct Workspace {
     pub host_log: Vec<Activity>,
     pub host_error: Option<String>,
     pub recent_hosts: Vec<recent_hosts::RecentHost>,
-    /// Where Claude runs (proxy or API) and the API key, as saved in `claude.json`.
+    /// Where Claude runs (the Claude Code CLI or the API) and the API key, as saved in
+    /// `claude.json`.
     pub claude: ClaudeSettings,
     /// Whether that service answered the last check; `None` while checking.
     pub claude_online: Option<bool>,
+    /// The Claude Code CLI's version, when the last check found it.
+    pub claude_version: Option<String>,
     /// Ignores a check that finishes after the settings changed.
     claude_check: u64,
     pub api_key_field: Entity<TextField>,
@@ -282,6 +285,7 @@ impl Workspace {
             recent_hosts,
             claude,
             claude_online: None,
+            claude_version: None,
             claude_check: 0,
             api_key_field,
             editing_api_key: false,
@@ -392,25 +396,32 @@ impl Workspace {
     }
 
     // ---------------------------------------------------------------------------------------
-    // Proxy check, permissions & self-update
+    // Claude check, permissions & self-update
 
     /// The settings in effect: the saved ones, with environment overrides (`RCD_BACKEND`...).
     pub fn claude_config(&self) -> AgentConfig {
         AgentConfig::from_settings(&self.claude)
     }
 
-    /// Checks the proxy, or the API key against the API (free: it lists models).
+    /// Looks for the Claude Code CLI (and asks its version), or checks the API key against the
+    /// API (free: it lists models).
     pub fn check_claude_status(&mut self, cx: &mut Context<Self>) {
         self.claude_online = None;
         self.claude_check += 1;
         let seq = self.claude_check;
         let config = self.claude_config();
-        let check = self.rt.spawn(async move { agent::check(&config).await });
+        let check = self.rt.spawn(async move {
+            match config.backend {
+                Backend::ClaudeCode => agent::cli::version().await,
+                Backend::Anthropic => agent::check(&config).await.then(String::new),
+            }
+        });
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
-            let ok = check.await.unwrap_or(false);
+            let found = check.await.ok().flatten();
             let _ = this.update(cx, |this, cx| {
                 if this.claude_check == seq {
-                    this.claude_online = Some(ok);
+                    this.claude_online = Some(found.is_some());
+                    this.claude_version = found.filter(|v| !v.is_empty());
                     cx.notify();
                 }
             });
@@ -427,7 +438,7 @@ impl Workspace {
         self.claude.backend = backend;
         self.editing_api_key = false;
         let msg = match backend {
-            Backend::Proxy => "Usando Proxy do Claude Code",
+            Backend::ClaudeCode => "Usando o Claude Code CLI",
             Backend::Anthropic => "Usando API da Anthropic",
         };
         self.save_claude_settings(Some((msg, theme::ACCENT)), cx);
@@ -1311,6 +1322,7 @@ async fn agent_loop(
             }
             AgentCommand::Restore { meta, messages } => {
                 agent.restore(messages);
+                agent.set_cli_session(meta.cli_session.clone());
                 record = Some(meta);
                 continue;
             }
@@ -1360,6 +1372,9 @@ async fn agent_loop(
                     meta.turns += 1;
                     meta.usage.add(&usage);
                     meta.updated_at = history::now();
+                    if let Some(id) = agent.cli_session() {
+                        meta.cli_session = Some(id.to_string());
+                    }
                     let saved = save_conversation(meta.clone(), agent.messages().to_vec()).await;
                     let _ = updates.send(Update::Saved(Box::new(saved)));
                 }

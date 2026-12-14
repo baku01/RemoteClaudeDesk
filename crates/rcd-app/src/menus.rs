@@ -264,7 +264,7 @@ impl Workspace {
         let model_provider = if self.claude_config().backend == rcd_core::agent::Backend::Anthropic {
             "Claude (API da Anthropic)"
         } else {
-            "Claude (Proxy)"
+            "Claude (Claude Code CLI)"
         };
         let body = popover()
             .id("menu")

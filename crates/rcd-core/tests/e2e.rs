@@ -1,6 +1,6 @@
 //! Host and controller as two real `net::Node`s on this machine (QUIC over UDP), found by LAN
-//! discovery or through a local DHT, and the agent loop against a fake proxy that speaks the
-//! Anthropic Messages SSE format.
+//! discovery or through a local DHT, and the agent loop against a fake Messages endpoint that
+//! speaks the Anthropic SSE format and a fake Claude Code CLI that speaks its stream-json.
 
 use std::sync::Mutex;
 use std::time::Duration;
@@ -476,9 +476,9 @@ async fn host_punches_towards_a_knock() {
     drop(testnet);
 }
 
-/// A fake proxy: answers each /v1/messages with the next scripted SSE reply and records the
-/// request bodies.
-async fn fake_proxy(replies: Vec<String>) -> (String, mpsc::UnboundedReceiver<Value>) {
+/// A fake Messages endpoint: answers each /v1/messages with the next scripted SSE reply and
+/// records the request bodies.
+async fn fake_messages(replies: Vec<String>) -> (String, mpsc::UnboundedReceiver<Value>) {
     let (url, mut raw) = fake_api(replies.into_iter().map(|r| (200, r)).collect()).await;
     let (tx, rx) = mpsc::unbounded_channel();
     tokio::spawn(async move {
@@ -574,14 +574,14 @@ async fn agent_runs_claude_tool_calls_on_the_remote_host() {
         json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}}),
         json!({"type": "message_stop"}),
     ]);
-    let (url, mut requests) = fake_proxy(vec![tool_round, final_round]).await;
+    let (url, mut requests) = fake_messages(vec![tool_round, final_round]).await;
 
     let mut agent = Agent::new(
         AgentConfig {
-            backend: Backend::Proxy,
+            backend: Backend::Anthropic,
             base_url: url,
-            api_key: None,
-            model: "claude-haiku-4-5-20251001".into(),
+            api_key: Some("sk-ant-test".into()),
+            model: "claude-opus-5-5".into(),
             effort: Some("high".into()),
         },
         &info,
@@ -603,8 +603,8 @@ async fn agent_runs_claude_tool_calls_on_the_remote_host() {
     );
     assert!(seen.contains(&AgentEvent::TextDelta("Pronto.".into())));
 
-    // What the proxy needs to keep its live session: the same system and tools, the first
-    // request's history as an exact prefix of the second, and the result tied to its call.
+    // What prompt caching needs: the same system and tools, the first request's history as an
+    // exact prefix of the second, and the result tied to its call.
     let first = requests.recv().await.unwrap();
     let second = requests.recv().await.unwrap();
     assert_eq!(first["system"], second["system"]);
@@ -620,8 +620,6 @@ async fn agent_runs_claude_tool_calls_on_the_remote_host() {
     );
     assert_eq!(m2[2]["content"][0]["tool_use_id"], json!("toolu_1"));
     assert!(second["system"].as_str().unwrap().contains("test-host"));
-    // Nothing the proxy does not expect.
-    assert!(first.get("cache_control").is_none() && first.get("thinking").is_none());
 }
 
 /// Straight to the API: the key in `x-api-key`, automatic caching, visible thinking, a retry
@@ -777,4 +775,180 @@ async fn screen_tools_need_the_hosts_permission_and_stop_when_taken_back() {
     .await
     .unwrap();
     assert!(!out.ok && out.output.contains("took back the screen"), "{}", out.output);
+}
+
+/// A stand-in for the Claude Code CLI: speaks its stream-json on stdin/stdout like `claude -p`
+/// does, and logs what it was given to files beside itself.
+#[cfg(unix)]
+const FAKE_CLAUDE: &str = r#"#!/bin/sh
+here=$(dirname "$0")
+echo spawn >> "$here/spawns.txt"
+printf '%s\n' "$@" > "$here/args.txt"
+read -r init; printf '%s\n' "$init" > "$here/init.txt"
+read -r user; printf '%s\n' "$user" > "$here/user1.txt"
+echo '{"type":"system","subtype":"init","session_id":"S1","tools":["mcp__rcd__edit"]}'
+echo '{"type":"control_request","request_id":"c0","request":{"subtype":"mcp_message","server_name":"rcd","message":{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}}}'
+read -r r; printf '%s\n' "$r" > "$here/initialize.txt"
+echo '{"type":"control_request","request_id":"c1","request":{"subtype":"mcp_message","server_name":"rcd","message":{"jsonrpc":"2.0","method":"notifications/initialized"}}}'
+read -r r
+echo '{"type":"control_request","request_id":"c2","request":{"subtype":"mcp_message","server_name":"rcd","message":{"jsonrpc":"2.0","id":1,"method":"tools/list"}}}'
+read -r r; printf '%s\n' "$r" > "$here/list.txt"
+echo '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"message_start","message":{"id":"m1","usage":{"input_tokens":5,"cache_read_input_tokens":100,"output_tokens":1}}}}'
+echo '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}}'
+echo '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Vou trocar."}}}'
+echo '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig"}}}'
+echo '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_stop","index":0}}'
+echo '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_1","name":"mcp__rcd__edit","input":{}}}}'
+echo '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"notes.txt\",\"old_string\":\"dois\",\"new_string\":\"2\"}"}}}'
+echo '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_stop","index":1}}'
+echo '{"type":"assistant","parent_tool_use_id":null,"message":{"id":"m1","role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"mcp__rcd__edit","input":{"path":"notes.txt","old_string":"dois","new_string":"2"}}]}}'
+echo '{"type":"control_request","request_id":"c3","request":{"subtype":"mcp_message","server_name":"rcd","message":{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"edit","arguments":{"path":"notes.txt","old_string":"dois","new_string":"2"},"_meta":{"claudecode/toolUseId":"toolu_1"}}}}}'
+read -r r; printf '%s\n' "$r" > "$here/call.txt"
+echo '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":40}}}'
+echo '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"message_stop"}}'
+echo '{"type":"keep_alive"}'
+echo '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"message_start","message":{"id":"m2","usage":{"input_tokens":3,"output_tokens":1}}}}'
+echo '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}}'
+echo '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Pronto."}}}'
+echo '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_stop","index":0}}'
+echo '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":7}}}'
+echo '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"message_stop"}}'
+echo '{"type":"result","subtype":"success","is_error":false,"session_id":"S1","result":"Pronto."}'
+read -r user; printf '%s\n' "$user" > "$here/user2.txt"
+echo '{"type":"assistant","parent_tool_use_id":null,"message":{"id":"m3","role":"assistant","content":[{"type":"text","text":"Segunda."}]}}'
+echo '{"type":"result","subtype":"success","is_error":false,"session_id":"S1","result":"Segunda."}'
+read -r user
+echo '{"type":"result","subtype":"error_during_execution","is_error":true,"session_id":"S1","result":"Not logged in · Please run /login"}'
+read -r rest
+"#;
+
+/// The Claude Code CLI backend: the process is started with our flags, our tools are served to
+/// it over its MCP control messages and run on the remote host, its stream reaches the thread,
+/// the history is saved under our tool names, the process is kept for the next turn, and its
+/// errors come back in the user's terms.
+#[cfg(unix)]
+#[tokio::test]
+async fn agent_drives_the_claude_code_cli() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("notes.txt"), "linha um\nlinha dois\n").unwrap();
+    let (pair, events) = lan_pair(dir.path());
+    let _events = decide(events, true);
+    let (session, info, _session_events) = step("connect", connect(&pair.controller, &pair.id(), &Statuses::default()))
+        .await
+        .unwrap();
+
+    let fake = tempfile::tempdir().unwrap();
+    let script = fake.path().join("claude");
+    std::fs::write(&script, FAKE_CLAUDE).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::env::set_var("RCD_CLAUDE_PATH", &script);
+    let log = |name: &str| std::fs::read_to_string(fake.path().join(name)).unwrap_or_default();
+    let json_log = |name: &str| serde_json::from_str::<Value>(log(name).trim()).unwrap();
+
+    let mut agent = Agent::new(
+        AgentConfig {
+            backend: Backend::ClaudeCode,
+            base_url: String::new(),
+            api_key: None,
+            model: "claude-opus-5-5".into(),
+            effort: Some("high".into()),
+        },
+        &info,
+    );
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    step("first turn", agent.run_turn("troque dois por 2", &[], &session, &tx))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("notes.txt")).unwrap(),
+        "linha um\nlinha 2\n"
+    );
+    let args = log("args.txt");
+    for flag in [
+        "-p",
+        "--input-format",
+        "stream-json",
+        "--include-partial-messages",
+        "--tools=",
+        "--strict-mcp-config",
+        "--setting-sources=",
+        "--allowedTools=mcp__rcd__*",
+        "--model=claude-opus-5-5",
+        "--effort=high",
+    ] {
+        assert!(args.lines().any(|l| l == flag), "{flag} in {args}");
+    }
+    assert!(args.lines().any(|l| l.starts_with("--session-id=")), "{args}");
+    let init = json_log("init.txt");
+    assert_eq!(init["request"]["subtype"], "initialize");
+    assert_eq!(init["request"]["sdkMcpServers"], json!(["rcd"]));
+    assert!(init["request"]["systemPrompt"].as_str().unwrap().contains("test-host"));
+    let user = json_log("user1.txt");
+    assert_eq!(user["type"], "user");
+    assert_eq!(user["message"]["content"][0]["text"], "troque dois por 2");
+    assert_eq!(json_log("initialize.txt")["response"]["response"]["mcp_response"]["id"], 0);
+    let list = json_log("list.txt");
+    assert_eq!(list["response"]["request_id"], "c2");
+    let tools = list["response"]["response"]["mcp_response"]["result"]["tools"].as_array().unwrap();
+    assert!(tools.iter().any(|t| t["name"] == "edit" && t["inputSchema"].is_object()));
+    let call = json_log("call.txt");
+    assert_eq!(call["response"]["request_id"], "c3");
+    let result = &call["response"]["response"]["mcp_response"];
+    assert_eq!(result["id"], 2);
+    assert_eq!(result["result"]["isError"], false);
+
+    let mut seen = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        seen.push(ev);
+    }
+    assert!(seen.contains(&AgentEvent::ThinkingDelta("Vou trocar.".into())), "{seen:?}");
+    assert!(
+        seen.iter()
+            .any(|e| matches!(e, AgentEvent::ToolStarted { id, name, .. } if id == "toolu_1" && name == "edit")),
+        "{seen:?}"
+    );
+    assert!(
+        seen.iter().any(|e| matches!(e, AgentEvent::ToolFinished { ok: true, .. })),
+        "{seen:?}"
+    );
+    assert!(seen.contains(&AgentEvent::TextDelta("Pronto.".into())));
+    let usage: Vec<_> = seen
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::Usage(u) => Some(*u),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(usage.len(), 2, "one per message: {seen:?}");
+    assert_eq!((usage[0].cache_read, usage[0].output), (100, 40));
+
+    // Saved like the API backend's history: our tool names, the result after its call.
+    let m = agent.messages();
+    assert_eq!(m.len(), 4, "{m:?}");
+    assert_eq!(m[1]["content"][0]["type"], "thinking");
+    assert_eq!(m[1]["content"][1]["name"], "edit");
+    assert_eq!(m[2]["content"][0]["tool_use_id"], "toolu_1");
+    assert_eq!(m[3]["content"][0]["text"], "Pronto.");
+    assert_eq!(agent.cli_session(), Some("S1"));
+
+    // The same process takes the next prompt; a message that was not streamed still shows.
+    step("second turn", agent.run_turn("e agora?", &[], &session, &tx)).await.unwrap();
+    assert_eq!(json_log("user2.txt")["message"]["content"][0]["text"], "e agora?");
+    assert_eq!(log("spawns.txt").lines().count(), 1);
+    assert_eq!(agent.messages().last().unwrap()["content"][0]["text"], "Segunda.");
+    let mut seen = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        seen.push(ev);
+    }
+    assert!(seen.contains(&AgentEvent::TextDelta("Segunda.".into())), "{seen:?}");
+
+    let error = step("third turn", agent.run_turn("mais", &[], &session, &tx))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("/login"), "{error}");
+    std::env::remove_var("RCD_CLAUDE_PATH");
 }

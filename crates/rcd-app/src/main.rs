@@ -1,5 +1,6 @@
 //! RemoteClaudeDesk: access another computer by its ID, with that computer's user approving
-//! each connection, and let Claude Code (running here, through the local proxy) work on it.
+//! each connection, and let Claude (running here, through the Claude Code CLI or the Anthropic
+//! API) work on it.
 
 // Release builds on Windows are GUI apps: no console window behind them.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]

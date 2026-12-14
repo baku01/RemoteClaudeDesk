@@ -6,7 +6,7 @@ license.workspace = true
 
 # Everything that does not need a window: wire protocol, device identity, LAN discovery,
 # the host side (approval, remote tools, PTY) and the controller side (remote session and
-# the agent loop that talks to the local Claude Code proxy).
+# the agent loop that runs Claude through the Claude Code CLI or the Anthropic API).
 
 [dependencies]
 anyhow = "1"
@@ -17,7 +17,7 @@ gethostname = "1"
 if-addrs = "0.15"
 portable-pty = "0.9"
 rand = "0.9"
-# The proxy is plain http://127.0.0.1; TLS is for the updater (GitHub). The platform's TLS
+# TLS is for the Anthropic API and the updater (GitHub). The platform's TLS
 # (Security.framework, SChannel) needs no C toolchain or NASM in CI.
 reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "native-tls"] }
 self-replace = "1"
