@@ -22,6 +22,8 @@ const MAX_ATTACHMENTS: usize = 20;
 const SESSIONS_SHOWN: usize = 6;
 /// The saved conversation's column, for lines short enough to read.
 const HISTORY_MAX_WIDTH: f32 = 880.;
+/// Space on each side of that column.
+const HISTORY_GUTTER: f32 = 18.;
 
 /// A saved conversation open for reading on the home screen.
 pub struct HistoryView {
@@ -477,10 +479,13 @@ impl Workspace {
             rcd_core::identity::format_id(&meta.host_id),
             when_label(meta.updated_at, history::now())
         );
-        let header = bar()
-            .h(px(52.))
-            .px(px(12.))
+        // Lined up with the conversation's column below it.
+        let header_row = div()
+            .flex()
+            .items_center()
             .gap(px(10.))
+            .w_full()
+            .max_w(px(HISTORY_MAX_WIDTH + 2. * HISTORY_GUTTER))
             .child(
                 header_button("history-back", Icon::ChevronLeft, "Voltar")
                     .tooltip(tooltip("Voltar para a tela inicial"))
@@ -517,6 +522,7 @@ impl Workspace {
                     .on_click(cx.listener(move |this, _, window, cx| this.resume_saved_session(&id, window, cx)))
                     .into_any_element()
             });
+        let header = bar().h(px(52.)).justify_center().px(px(12.)).child(header_row);
 
         let this = cx.entity().downgrade();
         let selection = self.selection.clone();
@@ -527,17 +533,17 @@ impl Workspace {
             let ws = workspace.read(cx);
             match ws.history_view.as_ref().and_then(|v| v.thread.item(ix)) {
                 // A readable column, centered, instead of lines as wide as the window.
+                // Block layout on purpose: a list item's root fills the list's width only as a
+                // block (as a flex row GPUI sizes it to its content), and auto margins then
+                // center the capped column.
                 Some(item) => div()
-                    .flex()
-                    .justify_center()
-                    .px(px(18.))
+                    .px(px(HISTORY_GUTTER))
                     .pt(px(if ix == 0 { 16. } else { 6. }))
                     .pb(px(8.))
                     .child(
                         div()
-                            .w_full()
                             .max_w(px(HISTORY_MAX_WIDTH))
-                            .min_w_0()
+                            .mx_auto()
                             .child(render_item(ix, item, &this, &selection)),
                     )
                     .into_any_element(),
