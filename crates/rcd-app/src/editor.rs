@@ -18,7 +18,7 @@ use crate::icons::{icon, Icon};
 use crate::selectable_text::compute_runs;
 use crate::text_field::{clamp_boundary, word_range_at, TextField, TextFieldEvent};
 use crate::theme::{self, color};
-use crate::ui::{icon_button, shortcut, spinner, tooltip};
+use crate::ui::{icon_button, shortcut, spinner, tooltip, Ellipsis as _};
 use crate::workspace::{bar, button, Workspace};
 
 actions!(editor, [EditorSelectAll, EditorCopy, EditorFind, EditorCloseFind, EditorCloseTab]);
@@ -594,7 +594,7 @@ impl Workspace {
                     )
                     .size(px(13.)),
                 )
-                .child(div().max_w(px(180.)).truncate().child(tab.title.clone()))
+                .child(div().max_w(px(180.)).ellipsis().child(tab.title.clone()))
                 .child(
                     div()
                         .id(("close-tab", ix))
@@ -676,7 +676,7 @@ impl Workspace {
                                     .id("breadcrumb-path")
                                     .flex_1()
                                     .min_w_0()
-                                    .truncate()
+                                    .ellipsis()
                                     .font_family(theme::code_family())
                                     .cursor_pointer()
                                     .hover(|s| s.text_color(color(theme::TEXT_BRIGHT)))

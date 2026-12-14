@@ -13,13 +13,15 @@ use rcd_core::protocol::Image;
 use crate::icons::{icon, Icon};
 use crate::theme::{self, color};
 use crate::thread::{render_item, Thread};
-use crate::ui::{action_button, icon_button, spinner, tooltip, ButtonVariant};
+use crate::ui::{action_button, icon_button, spinner, tooltip, ButtonVariant, Ellipsis as _};
 use crate::workspace::{bar, header_button, ConnectState, Workspace};
 
 /// As many as Claude Desktop takes in one message; more and the API's per-image limits tighten.
 const MAX_ATTACHMENTS: usize = 20;
 /// Saved conversations listed before "Mostrar todas".
 const SESSIONS_SHOWN: usize = 6;
+/// The saved conversation's column, for lines short enough to read.
+const HISTORY_MAX_WIDTH: f32 = 880.;
 
 /// A saved conversation open for reading on the home screen.
 pub struct HistoryView {
@@ -200,14 +202,14 @@ impl Workspace {
                         .flex_col()
                         .child(
                             div()
-                                .truncate()
+                                .ellipsis()
                                 .text_size(px(12.))
                                 .text_color(color(theme::TEXT_BRIGHT))
                                 .child(a.name.clone()),
                         )
                         .child(
                             div()
-                                .truncate()
+                                .ellipsis()
                                 .text_size(px(11.))
                                 .text_color(color(theme::DIM))
                                 .child(a.summary.clone()),
@@ -368,12 +370,12 @@ impl Workspace {
                         .gap(px(1.))
                         .child(
                             div()
-                                .truncate()
+                                .ellipsis()
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(color(theme::TEXT_BRIGHT))
                                 .child(meta.title.clone()),
                         )
-                        .child(div().truncate().text_size(px(11.)).text_color(color(theme::DIM)).child(format!(
+                        .child(div().ellipsis().text_size(px(11.)).text_color(color(theme::DIM)).child(format!(
                             "{} · {turns} · {}",
                             meta.host_name,
                             when_label(meta.updated_at, now)
@@ -421,8 +423,17 @@ impl Workspace {
                             .text_color(color(theme::TEXT_BRIGHT))
                             .child("Conversas salvas"),
                     )
-                    .child(div().flex_1())
-                    .child(div().text_size(px(11.)).text_color(color(theme::DIM)).child(total.to_string())),
+                    .child(
+                        div()
+                            .ml(px(2.))
+                            .px(px(6.))
+                            .py(px(1.))
+                            .rounded(px(4.))
+                            .bg(color(theme::BG))
+                            .text_size(px(11.))
+                            .text_color(color(theme::MUTED))
+                            .child(total.to_string()),
+                    ),
             )
             .child(div().flex().flex_col().gap(px(6.)).children(rows))
             .when(total > SESSIONS_SHOWN, |d| {
@@ -483,12 +494,12 @@ impl Workspace {
                     .flex_col()
                     .child(
                         div()
-                            .truncate()
+                            .ellipsis()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(color(theme::TEXT_BRIGHT))
                             .child(meta.title.clone()),
                     )
-                    .child(div().truncate().text_size(px(11.)).text_color(color(theme::DIM)).child(subtitle)),
+                    .child(div().ellipsis().text_size(px(11.)).text_color(color(theme::DIM)).child(subtitle)),
             )
             .child(if connecting {
                 div()
@@ -515,11 +526,20 @@ impl Workspace {
             };
             let ws = workspace.read(cx);
             match ws.history_view.as_ref().and_then(|v| v.thread.item(ix)) {
+                // A readable column, centered, instead of lines as wide as the window.
                 Some(item) => div()
+                    .flex()
+                    .justify_center()
                     .px(px(18.))
                     .pt(px(if ix == 0 { 16. } else { 6. }))
                     .pb(px(8.))
-                    .child(render_item(ix, item, &this, &selection))
+                    .child(
+                        div()
+                            .w_full()
+                            .max_w(px(HISTORY_MAX_WIDTH))
+                            .min_w_0()
+                            .child(render_item(ix, item, &this, &selection)),
+                    )
                     .into_any_element(),
                 None => div().into_any_element(),
             }

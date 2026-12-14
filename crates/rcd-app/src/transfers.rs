@@ -15,7 +15,7 @@ use rcd_core::transfer::{self, Progress};
 
 use crate::icons::{icon, Icon};
 use crate::theme::{self, color};
-use crate::ui::{icon_button, tooltip};
+use crate::ui::{icon_button, tooltip, Ellipsis as _};
 use crate::workspace::Workspace;
 
 /// Finished transfers kept in the list, below the running ones.
@@ -369,7 +369,7 @@ impl Workspace {
                     .flex()
                     .flex_col()
                     .gap(px(3.))
-                    .child(div().truncate().text_color(color(theme::TEXT_BRIGHT)).child(t.label.clone()))
+                    .child(div().ellipsis().text_color(color(theme::TEXT_BRIGHT)).child(t.label.clone()))
                     .when(running, |d| {
                         d.child(
                             div()
@@ -380,7 +380,7 @@ impl Workspace {
                                 .child(div().h_full().rounded_full().bg(color(theme::ACCENT)).w(gpui::relative(fraction))),
                         )
                     })
-                    .child(div().truncate().text_size(px(11.)).text_color(color(status_color)).child(status)),
+                    .child(div().ellipsis().text_size(px(11.)).text_color(color(status_color)).child(status)),
             )
             .child(if running {
                 icon_button(("cancel-transfer", id as usize), Icon::Stop, false)

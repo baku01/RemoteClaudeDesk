@@ -11,7 +11,7 @@ use rcd_core::identity;
 use crate::icons::{icon, Icon};
 use crate::selectable_text::{selection_key, SelectableText};
 use crate::theme::{self, color};
-use crate::ui::{action_button, badge, icon_button, pulse_dot, spinner, tooltip, ButtonVariant};
+use crate::ui::{action_button, badge, icon_button, pulse_dot, spinner, tooltip, ButtonVariant, Ellipsis as _};
 use crate::workspace::{button, header_button, ConnectState, Workspace, EFFORTS, MODELS};
 use rcd_core::agent::Backend;
 
@@ -77,9 +77,11 @@ impl Workspace {
                                         .flex_1()
                                         .min_w_0()
                                         .when(narrow, |d| d.w_full())
+                                        // Whether Claude answers decides whether connecting is any use,
+                                        // so it sits right under the form, above the fold.
                                         .child(self.render_connect_form(window, cx))
-                                        .when(!self.recent_hosts.is_empty(), |d| d.child(self.render_recent_hosts(cx)))
-                                        .child(self.render_claude_card(window, cx)),
+                                        .child(self.render_claude_card(window, cx))
+                                        .when(!self.recent_hosts.is_empty(), |d| d.child(self.render_recent_hosts(cx))),
                                 ),
                         ),
                 ),
@@ -295,7 +297,7 @@ impl Workspace {
                     .child(
                         div()
                             .max_w(px(180.))
-                            .truncate()
+                            .ellipsis()
                             .px(px(7.))
                             .py(px(2.))
                             .rounded(px(4.))
@@ -515,7 +517,7 @@ impl Workspace {
                                             .gap(px(6.))
                                             .child(
                                                 div()
-                                                    .truncate()
+                                                    .ellipsis()
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .text_color(color(theme::TEXT_BRIGHT))
                                                     .child(host.name.clone()),
@@ -602,7 +604,7 @@ impl Workspace {
                 })
                 .tooltip(tooltip(label))
                 .child(icon(glyph, color(if on { theme::ACCENT } else { theme::MUTED })).size(px(12.)))
-                .child(div().min_w_0().truncate().child(label))
+                .child(div().min_w_0().ellipsis().child(label))
                 .on_click(cx.listener(move |this, _, _, cx| this.set_backend(backend, cx)))
         };
         card()
@@ -630,7 +632,7 @@ impl Workspace {
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .truncate()
+                                    .ellipsis()
                                     .text_size(theme::UI_TEXT)
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(color(theme::TEXT_BRIGHT))
@@ -668,9 +670,9 @@ impl Workspace {
                     .gap(px(8.))
                     .text_size(px(12.))
                     .text_color(color(theme::MUTED))
-                    .child(div().min_w_0().truncate().font_family(theme::code_family()).child(config.base_url.clone()))
+                    .child(div().min_w_0().ellipsis().font_family(theme::code_family()).child(config.base_url.clone()))
                     .child("·")
-                    .child(div().min_w_0().truncate().child(format!("{} ({})", MODELS[self.model_ix], EFFORTS[self.effort_ix]))),
+                    .child(div().min_w_0().ellipsis().child(format!("{} ({})", MODELS[self.model_ix], EFFORTS[self.effort_ix]))),
             )
             .child(hint(if api {
                 "Cobrado por token na sua conta da Anthropic. O histórico vai com cache automático (relido a 10% do preço), resultados grandes são cortados em ~12 mil tokens e só as 3 capturas de tela mais recentes ficam na conversa."
@@ -720,7 +722,7 @@ impl Workspace {
                         .child(
                             div()
                                 .min_w_0()
-                                .truncate()
+                                .ellipsis()
                                 .px(px(6.))
                                 .py(px(2.))
                                 .rounded(px(4.))
@@ -857,7 +859,7 @@ impl Workspace {
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .truncate()
+                                    .ellipsis()
                                     .font_family(theme::code_family())
                                     .text_color(color(theme::TEXT))
                                     .child(a.text.clone()),

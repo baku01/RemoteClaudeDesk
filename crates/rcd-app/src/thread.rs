@@ -18,7 +18,7 @@ use crate::markdown::{highlighted_multiline, render_markdown};
 use crate::menus::{access_color, access_icon, Menu};
 use crate::selectable_text::{selection_key, SelectableText, TextSelection};
 use crate::theme::{self, color};
-use crate::ui::{badge, icon_button, popover_above, pulse_dot, spinner, tooltip};
+use crate::ui::{badge, icon_button, popover_above, pulse_dot, spinner, tooltip, Ellipsis as _};
 use crate::workspace::{bar, header_button, Workspace, EFFORTS, MODELS};
 use rcd_core::protocol::Access;
 
@@ -371,7 +371,7 @@ impl Workspace {
                                 .child(
                                     div()
                                         .min_w_0()
-                                        .truncate()
+                                        .ellipsis()
                                         .text_size(px(15.))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(color(theme::TEXT_BRIGHT))
@@ -396,7 +396,7 @@ impl Workspace {
                                 .text_size(theme::UI_SMALL)
                                 .text_color(color(theme::MUTED))
                                 .child(icon(Icon::Folder, color(theme::DIM)).size(px(13.)))
-                                .child(div().flex_1().font_family(theme::code_family()).min_w_0().truncate().child(root)),
+                                .child(div().flex_1().font_family(theme::code_family()).min_w_0().ellipsis().child(root)),
                         )
                         .child(
                             div()
@@ -880,7 +880,7 @@ fn render_thinking_block(
                         div()
                             .flex_1()
                             .min_w_0()
-                            .truncate()
+                            .ellipsis()
                             .text_size(px(12.))
                             .italic()
                             .text_color(color(theme::DIM))
@@ -1165,7 +1165,7 @@ fn render_tool(
                     .id(("tool-open", ix))
                     .flex_1()
                     .min_w_0()
-                    .truncate()
+                    .ellipsis()
                     .font_family(theme::code_family())
                     .text_size(px(12.5))
                     .text_color(color(theme::ACCENT))
@@ -1182,7 +1182,7 @@ fn render_tool(
             None => div()
                 .flex_1()
                 .min_w_0()
-                .truncate()
+                .ellipsis()
                 .font_family(theme::code_family())
                 .text_size(px(12.5))
                 .text_color(color(theme::MUTED))
@@ -1292,6 +1292,7 @@ fn render_tool(
                     lang,
                     &s("content"),
                     Some(theme::ADDED_BG),
+                    false,
                     limit,
                     expanded,
                     ws,
@@ -1305,6 +1306,7 @@ fn render_tool(
                     Lang::Shell,
                     &s("command"),
                     None,
+                    true,
                     limit,
                     expanded,
                     ws,
@@ -1393,6 +1395,7 @@ fn code_snippet(
     lang: Lang,
     text: &str,
     bg: Option<u32>,
+    wrap: bool,
     keep: usize,
     expanded: bool,
     ws: &WeakEntity<Workspace>,
@@ -1403,24 +1406,34 @@ fn code_snippet(
     let sel_id = selection_key(("tool-code", ix, sub));
     let copy_text = text.to_string();
     let ws_copy = ws.clone();
+    let code = SelectableText::new(sel_id, joined, selection.clone()).with_highlights(hl);
+    // A command wraps, clear of the Copy button. Code keeps its lines and scrolls sideways;
+    // there the button only shows on hover, so it never sits on top of the text for good.
     let mut frame = code_frame(color(bg.unwrap_or(theme::BG)))
         .relative()
+        .group("tool-code")
         .child(
             div()
                 .id(("tool-code-scroll", ix * 10 + sub))
                 .pl(px(10.))
-                .pr(px(72.))
+                .pr(px(if wrap { 76. } else { 10. }))
                 .py(px(6.))
-                .overflow_x_scroll()
                 .text_color(color(theme::TEXT))
-                .child(SelectableText::new(sel_id, joined, selection.clone()).with_highlights(hl).nowrap()),
+                .map(|d| {
+                    if wrap {
+                        d.child(code)
+                    } else {
+                        d.overflow_x_scroll().child(code.nowrap())
+                    }
+                }),
         )
         .child(
             div()
                 .id(("tool-copy", ix * 10 + sub))
                 .absolute()
-                .top(px(4.))
+                .top(px(5.))
                 .right(px(6.))
+                .when(!wrap, |d| d.invisible().group_hover("tool-code", |s| s.visible()).shadow_md())
                 .flex()
                 .items_center()
                 .gap(px(4.))
@@ -1505,6 +1518,8 @@ fn output_block(
     ws: &WeakEntity<Workspace>,
     selection: &Entity<TextSelection>,
 ) -> AnyElement {
+    let output = tidy_output(output);
+    let output = output.as_str();
     let (shown, hidden) = preview(output, keep);
     let sel_id = selection_key(("tool-out", ix));
     let text_color = color(if failed { theme::RED } else { theme::MUTED });
@@ -1521,6 +1536,29 @@ fn output_block(
         frame = frame.child(expand_footer(ix, hidden, expanded, ws));
     }
     frame.into_any_element()
+}
+
+/// Command output as worth reading: without the blank lines shells print before and after it
+/// (PowerShell's tables), and with runs of blank lines inside it shown as one.
+fn tidy_output(output: &str) -> String {
+    let mut lines: Vec<&str> = Vec::new();
+    let mut blank_run = false;
+    for line in output.lines() {
+        let line = line.trim_end();
+        if line.is_empty() {
+            if !lines.is_empty() && !blank_run {
+                lines.push("");
+            }
+            blank_run = true;
+        } else {
+            lines.push(line);
+            blank_run = false;
+        }
+    }
+    while lines.last() == Some(&"") {
+        lines.pop();
+    }
+    lines.join("\n")
 }
 
 fn todo_checklist(ix: usize, input: &Value, selection: &Entity<TextSelection>) -> AnyElement {
@@ -1653,6 +1691,17 @@ mod tests {
         );
         assert_eq!(tokens(850), "850");
         assert_eq!(tokens(2_500_000), "2,5 mi");
+    }
+
+    #[test]
+    fn tool_output_drops_blank_edges_and_repeated_blank_lines() {
+        assert_eq!(
+            tidy_output("\r\n\n  Id Name\r\n  -- ----\r\n\n\n\n  1 a  \n\n"),
+            "  Id Name\n  -- ----\n\n  1 a"
+        );
+        assert_eq!(tidy_output(""), "");
+        assert_eq!(tidy_output("\n\n"), "");
+        assert_eq!(tidy_output("one"), "one");
     }
 
     #[test]

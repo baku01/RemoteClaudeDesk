@@ -28,7 +28,7 @@ use crate::text_field::{TextField, TextFieldEvent};
 use crate::theme::{self, color};
 use crate::thread::{Thread, ThreadItem, ToolState};
 use crate::tree::Tree;
-use crate::ui::{action_button, enter, icon_button, toast, tooltip, ButtonVariant, ENTER};
+use crate::ui::{action_button, enter, icon_button, toast, tooltip, ButtonVariant, Ellipsis as _, ENTER};
 
 actions!(workspace, [OpenTerminal]);
 
@@ -211,7 +211,11 @@ pub struct Workspace {
 
 impl Workspace {
     pub fn new(rt: tokio::runtime::Handle, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let id_field = cx.new(|cx| TextField::new("000 000 000", false, cx).mono());
+        let id_field = cx.new(|cx| {
+            TextField::new("000 000 000", false, cx)
+                .mono()
+                .only(|c| c.is_ascii_digit() || c == ' ' || c == '-')
+        });
         let composer = cx.new(|cx| TextField::new("Peça algo ao Claude na máquina remota…", true, cx).accepts_images());
         let tree_filter = cx.new(|cx| TextField::new("Filtrar arquivos…", false, cx));
         let api_key_field = cx.new(|cx| TextField::new("sk-ant-…", false, cx).mono().masked());
@@ -1646,7 +1650,7 @@ impl Workspace {
                                         div()
                                             .flex_1()
                                             .min_w_0()
-                                            .truncate()
+                                            .ellipsis()
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(color(theme::TEXT_BRIGHT))
                                             .child(caption),
@@ -1773,6 +1777,90 @@ impl Workspace {
 
     fn render_approval(&self, req: &ConnectionRequest, cx: &mut Context<Self>) -> impl IntoElement {
         let root = directories_home().display().to_string();
+        // The body scrolls when the window is short; the decision buttons stay in a fixed
+        // footer so they are always in view. A fixed width (not `w_full`) keeps every text
+        // measured at its real width, so the card is as tall as its wrapped text.
+        let body = div()
+            .id("approval-body")
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .min_h_0()
+            .overflow_y_scroll()
+            .px(px(22.))
+            .pt(px(22.))
+            .pb(px(16.))
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(icon(Icon::Shield, color(theme::YELLOW)).size(px(18.)))
+                    .child(
+                        div()
+                            .text_size(px(16.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(color(theme::TEXT_BRIGHT))
+                            .child("Pedido de acesso remoto"),
+                    ),
+            )
+            .child(div().flex_none().text_size(px(14.)).line_height(px(21.)).text_color(color(theme::TEXT)).child(format!(
+                "{} ({}, {}) quer acessar este computador.",
+                req.client_name,
+                req.client_os,
+                req.path.label()
+            )))
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .px(px(14.))
+                    .py(px(12.))
+                    .rounded(px(8.))
+                    .bg(color(theme::BG))
+                    .border_1()
+                    .border_color(color(theme::ACCENT))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(12.))
+                            .line_height(px(17.))
+                            .text_color(color(theme::MUTED))
+                            .child("Código de verificação. Só aceite se for o mesmo exibido na tela da outra pessoa."),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .whitespace_nowrap()
+                            .font_family(theme::code_family())
+                            .text_size(px(22.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(color(theme::TEXT_BRIGHT))
+                            .child(req.code.clone()),
+                    ),
+            )
+            .child(div().flex_none().text_size(px(13.)).line_height(px(19.)).text_color(color(theme::MUTED)).child(format!(
+                "Se aceitar, o Claude, rodando na máquina de {}, poderá ler e editar arquivos e executar comandos como seu usuário, a partir de {root}. \
+                 Tudo aparece no registro de atividade, e você pode encerrar a sessão a qualquer momento.",
+                req.client_name
+            )))
+            .child(div().flex_none().child(self.render_screen_option(cx)));
+        let footer = div()
+            .flex()
+            .flex_none()
+            .justify_end()
+            .gap(px(8.))
+            .px(px(22.))
+            .py(px(14.))
+            .border_t_1()
+            .border_color(color(theme::BORDER))
+            .child(button("reject", "Recusar (Esc)", false).on_click(cx.listener(|this, _, _, cx| this.decide_incoming(false, cx))))
+            .child(button("accept", "Aceitar acesso", true).on_click(cx.listener(|this, _, _, cx| this.decide_incoming(true, cx))));
         div()
             .id("approval-backdrop")
             .absolute()
@@ -1786,85 +1874,19 @@ impl Workspace {
             .child(enter(
                 div()
                     .id("approval-card")
-                    .w_full()
-                    .max_w(px(476.))
+                    .w(px(476.))
+                    .max_w_full()
                     .max_h_full()
-                    .overflow_y_scroll()
                     .flex()
                     .flex_col()
-                    .gap(px(14.))
-                    .p(px(22.))
+                    .overflow_hidden()
                     .rounded(px(12.))
                     .bg(color(theme::ELEVATED))
                     .border_1()
                     .border_color(color(theme::BORDER_STRONG))
                     .shadow_lg()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(icon(Icon::Shield, color(theme::YELLOW)).size(px(18.)))
-                            .child(
-                                div()
-                                    .text_size(px(16.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(color(theme::TEXT_BRIGHT))
-                                    .child("Pedido de acesso remoto"),
-                            ),
-                    )
-                    .child(div().text_size(px(14.)).text_color(color(theme::TEXT)).child(format!(
-                        "{} ({}, {}) quer acessar este computador.",
-                        req.client_name,
-                        req.client_os,
-                        req.path.label()
-                    )))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(12.))
-                            .px(px(14.))
-                            .py(px(12.))
-                            .rounded(px(8.))
-                            .bg(color(theme::BG))
-                            .border_1()
-                            .border_color(color(theme::ACCENT))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_size(px(12.))
-                                    .line_height(px(17.))
-                                    .text_color(color(theme::MUTED))
-                                    .child("Código de verificação. Só aceite se for o mesmo exibido na tela da outra pessoa."),
-                            )
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .font_family(theme::code_family())
-                                    .text_size(px(22.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(color(theme::TEXT_BRIGHT))
-                                    .child(req.code.clone()),
-                            ),
-                    )
-                    .child(div().text_size(px(13.)).line_height(px(19.)).text_color(color(theme::MUTED)).child(format!(
-                        "Se aceitar, o Claude, rodando na máquina de {}, poderá ler e editar arquivos e executar comandos como seu usuário, a partir de {root}. \
-                         Tudo aparece no registro de atividade, e você pode encerrar a sessão a qualquer momento.",
-                        req.client_name
-                    )))
-                    .child(self.render_screen_option(cx))
-                    .child(
-                        div()
-                            .flex()
-                            .justify_end()
-                            .gap(px(8.))
-                            .pt(px(4.))
-                            .child(button("reject", "Recusar (Esc)", false).on_click(cx.listener(|this, _, _, cx| this.decide_incoming(false, cx))))
-                            .child(button("accept", "Aceitar acesso", true).on_click(cx.listener(|this, _, _, cx| this.decide_incoming(true, cx)))),
-                    ),
+                    .child(body)
+                    .child(footer),
                 ("approval", req.peer.port() as usize),
                 10.,
             ))

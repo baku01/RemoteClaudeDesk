@@ -467,7 +467,12 @@ pub(crate) fn compute_runs(text: &str, default_style: &TextStyle, highlights: &[
             runs.push(default_style.clone().to_run(start - ix));
         }
         if end > start {
-            runs.push(default_style.clone().highlight(*hl).to_run(end - start));
+            let mut style = default_style.clone().highlight(*hl);
+            // Markdown's inline `code` (marked by its chip background) is set in the code font.
+            if hl.background_color == Some(color(theme::INLINE_CODE_BG)) {
+                style.font_family = theme::code_family();
+            }
+            runs.push(style.to_run(end - start));
             ix = end;
         }
     }

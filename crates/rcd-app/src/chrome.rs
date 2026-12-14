@@ -5,7 +5,7 @@ use gpui::{div, prelude::*, px, Context, FontWeight, MouseButton, SharedString, 
 use crate::icons::{icon, Icon};
 use crate::menus::{access_color, access_icon};
 use crate::theme::{self, color};
-use crate::ui::{badge, pulse_dot, shortcut, spinner, status_item, tooltip};
+use crate::ui::{badge, pulse_dot, shortcut, spinner, status_item, tooltip, Ellipsis as _};
 use crate::workspace::{header_button, ConnectState, UpdateState, Workspace};
 use rcd_core::protocol::Access;
 
@@ -80,7 +80,7 @@ impl Workspace {
                     .child(
                         div()
                             .min_w_0()
-                            .truncate()
+                            .ellipsis()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(color(theme::TEXT_BRIGHT))
                             .child(title),
@@ -89,7 +89,7 @@ impl Workspace {
                         d.child(
                             div()
                                 .min_w_0()
-                                .truncate()
+                                .ellipsis()
                                 .text_size(theme::UI_SMALL)
                                 .text_color(color(theme::DIM))
                                 .child(text),
@@ -203,7 +203,7 @@ impl Workspace {
             .text_size(theme::UI_SMALL)
             .text_color(color(theme::MUTED))
             .child(icon(Icon::Monitor, color(theme::MUTED)).size(px(13.)))
-            .child(div().max_w(px(160.)).truncate().text_color(color(theme::TEXT)).child(machine))
+            .child(div().max_w(px(160.)).ellipsis().text_color(color(theme::TEXT)).child(machine))
             .child(div().flex_none().whitespace_nowrap().text_color(color(theme::DIM)).child(state))
             .when_some(self.hosting.as_ref(), |d, who| {
                 let screen = self.hosting_screen;
@@ -223,7 +223,7 @@ impl Workspace {
                         .border_color(color(theme::YELLOW))
                         .text_color(color(theme::YELLOW))
                         .child(icon(Icon::Shield, color(theme::YELLOW)).size(px(12.)))
-                        .child(div().max_w(px(140.)).truncate().child(format!("{who} acessando")))
+                        .child(div().max_w(px(140.)).ellipsis().child(format!("{who} acessando")))
                         .when(screen, |d| {
                             d.child(pulse_dot("status-screen-pulse", px(6.), theme::YELLOW)).child(
                                 status_item("status-stop-screen", false)
@@ -402,7 +402,7 @@ impl Workspace {
                 .into_any_element(),
             UpdateState::Failed(e) => div()
                 .max_w(px(300.))
-                .truncate()
+                .ellipsis()
                 .text_color(color(theme::RED))
                 .child(format!("Falha na atualização: {e}"))
                 .into_any_element(),

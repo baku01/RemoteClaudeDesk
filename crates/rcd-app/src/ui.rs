@@ -60,6 +60,24 @@ pub fn shortcut(key: &str) -> String {
 }
 
 // -------------------------------------------------------------------------------------------
+// Text
+
+/// One line of text that ends in `…` when it does not fit.
+///
+/// Use this instead of GPUI's `truncate()`. GPUI 0.2 caches a text's first measurement, and with
+/// `white-space: nowrap` it never measures again, so text first measured without a width
+/// (min/max-content passes in flex layouts) keeps its full width and is cut mid-glyph with no
+/// ellipsis. A wrapping text clamped to one line is measured again for each new width, so
+/// GPUI truncates it to the space it really gets.
+pub trait Ellipsis: Styled + Sized {
+    fn ellipsis(self) -> Self {
+        self.overflow_hidden().whitespace_normal().text_ellipsis().line_clamp(1)
+    }
+}
+
+impl<T: Styled> Ellipsis for T {}
+
+// -------------------------------------------------------------------------------------------
 // Controls
 
 /// A square icon button. `active` marks a toggle that is on (its panel is showing).
@@ -304,6 +322,6 @@ pub fn menu_item(id: impl Into<ElementId>, label: impl IntoElement, highlighted:
             d.bg(color(theme::HOVER_STRONG)).text_color(color(theme::TEXT_BRIGHT))
         })
         .active(|s| s.bg(color(theme::SELECTED)))
-        .child(div().flex_1().min_w_0().truncate().child(label))
+        .child(div().flex_1().min_w_0().ellipsis().child(label))
         .when(selected, |d| d.child(icon(Icon::Check, color(theme::ACCENT)).size(px(13.))))
 }

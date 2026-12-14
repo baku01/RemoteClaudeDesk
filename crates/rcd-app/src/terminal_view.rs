@@ -22,7 +22,7 @@ use rcd_core::controller::RemoteSession;
 
 use crate::icons::{icon, Icon};
 use crate::theme::{self, color};
-use crate::ui::{action_button, ButtonVariant};
+use crate::ui::{action_button, ButtonVariant, Ellipsis as _};
 
 const FONT_SIZE: Pixels = px(13.5);
 const LINE_HEIGHT: Pixels = px(19.);
@@ -606,7 +606,7 @@ impl Render for TerminalView {
                         .border_color(color(theme::BORDER))
                         .text_size(theme::UI_SMALL)
                         .text_color(color(theme::TEXT))
-                        .child(div().flex_1().min_w_0().truncate().child("O shell remoto foi encerrado."))
+                        .child(div().flex_1().min_w_0().ellipsis().child("O shell remoto foi encerrado."))
                         .child(
                             action_button(
                                 "restart-terminal",

@@ -162,6 +162,8 @@ pub struct TextField {
     masked: bool,
     /// Pasting an image emits `PasteImage` (the composer attaches it).
     accepts_images: bool,
+    /// When set, typed and pasted characters it rejects are dropped (the ID field: digits).
+    accept: Option<fn(char) -> bool>,
     /// Horizontal scroll offset for single-line fields.
     scroll_x: Pixels,
     /// Layout captured during the most recent paint, used for mouse hit-testing & vertical motion.
@@ -195,6 +197,7 @@ impl TextField {
             mono: false,
             masked: false,
             accepts_images: false,
+            accept: None,
             scroll_x: Pixels::ZERO,
             layout: None,
             is_selecting: false,
@@ -212,6 +215,12 @@ impl TextField {
 
     pub fn accepts_images(mut self) -> Self {
         self.accepts_images = true;
+        self
+    }
+
+    /// Keeps only the characters `accept` allows from what is typed or pasted.
+    pub fn only(mut self, accept: fn(char) -> bool) -> Self {
+        self.accept = Some(accept);
         self
     }
 
@@ -309,11 +318,18 @@ impl TextField {
     fn replace_range_internal(&mut self, range: Range<usize>, text: &str, record_undo: bool, cx: &mut Context<Self>) {
         let start = clamp_boundary(&self.content, range.start);
         let end = clamp_boundary(&self.content, range.end).max(start);
-        let normalized = if self.multiline {
+        let mut normalized = if self.multiline {
             text.replace("\r\n", "\n").replace('\r', "\n")
         } else {
             text.replace("\r\n", " ").replace(['\r', '\n'], " ")
         };
+        if let Some(accept) = self.accept {
+            normalized.retain(accept);
+            // A rejected key press changes nothing, not even the selection it would replace.
+            if !text.is_empty() && normalized.is_empty() {
+                return;
+            }
+        }
         if start == end && normalized.is_empty() {
             return;
         }

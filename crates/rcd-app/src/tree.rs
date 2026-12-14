@@ -10,7 +10,7 @@ use rcd_core::tools::DirEntry;
 
 use crate::icons::{icon, Icon};
 use crate::theme::{self, color};
-use crate::ui::{icon_button, spinner, tooltip};
+use crate::ui::{icon_button, spinner, tooltip, Ellipsis as _};
 use crate::workspace::{bar, Workspace};
 
 pub struct Tree {
@@ -415,7 +415,7 @@ impl Workspace {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .truncate()
+                            .ellipsis()
                             .text_color(color(if selected { theme::TEXT_BRIGHT } else { theme::TEXT }))
                             .child(name),
                     )
@@ -494,7 +494,7 @@ impl Workspace {
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(color(theme::TEXT_BRIGHT))
                             .child(icon(Icon::FolderOpen, color(theme::ACCENT)).size(px(13.)))
-                            .child(div().flex_1().min_w_0().truncate().child(root_name))
+                            .child(div().flex_1().min_w_0().ellipsis().child(root_name))
                             .when(root_loading, |d| d.child(spinner("root-load", px(11.), theme::ACCENT))),
                     )
                     .children(rendered_rows)
