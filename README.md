@@ -1,61 +1,183 @@
+<div align="center">
+
+<img src="packaging/macos/AppIcon512.png" alt="Ícone do RemoteClaudeDesk" width="128" height="128">
+
 # RemoteClaudeDesk
 
-Acesso remoto por ID, como o AnyDesk, mas sem vídeo: em vez de ver a tela do outro computador,
-você conversa com o **Claude Code rodando na sua máquina**, e ele lê, edita e executa comandos
-**na máquina remota**. Há também um terminal remoto interativo. Interface nativa em Rust com
-[GPUI](https://gpui.rs), no layout do Delta: thread do Claude, editor com os arquivos remotos e
-árvore de arquivos. Funciona no macOS e no Windows.
+**Acesso remoto por ID, como o AnyDesk, mas operado pelo Claude.**<br>
+Você conversa com o Claude na sua máquina, e ele lê, edita e executa comandos na máquina remota.
+
+[![CI/CD](https://github.com/baku01/RemoteClaudeDesk/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/baku01/RemoteClaudeDesk/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/baku01/RemoteClaudeDesk?label=release&color=d97757)](https://github.com/baku01/RemoteClaudeDesk/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/baku01/RemoteClaudeDesk/total?color=d97757)](https://github.com/baku01/RemoteClaudeDesk/releases)
+![Plataformas](https://img.shields.io/badge/plataformas-macOS%20%7C%20Windows-555)
+![Rust](https://img.shields.io/badge/Rust-GPUI-b7410e?logo=rust)
+![Claude Code](https://img.shields.io/badge/Claude%20Code-CLI-d97757)
+[![Licença MIT](https://img.shields.io/badge/licen%C3%A7a-MIT-blue)](Cargo.toml)
+
+[Instalação](#instalação) · [Primeiros passos](#primeiros-passos) · [Como funciona](#como-funciona) · [Recursos](#recursos-em-detalhe) · [Configuração](#configuração) · [Desenvolvimento](#desenvolvimento)
+
+<br>
+
+<img src="docs/screenshots/thread.png" alt="O Claude trabalhando num computador remoto: thread, editor e árvore de arquivos" width="900">
+
+</div>
+
+## Visão geral
+
+O RemoteClaudeDesk liga dois computadores pelo ID, como o AnyDesk, mas não transmite vídeo. Quem
+controla conversa com o **Claude, rodando na própria máquina**, e cada ferramenta que ele usa
+(ler, editar, buscar, rodar comandos, mexer em planilhas e documentos e, se permitido, usar a tela)
+**executa no computador remoto**. A pessoa do outro lado aprova a conexão, acompanha tudo ao vivo e
+pode encerrar quando quiser.
+
+- **Conexão por ID de 9 dígitos**, direta e criptografada (QUIC), sem servidor intermediário.
+- **Claude Code CLI** com a sua conta do Claude, ou a **API da Anthropic** com a sua chave.
+- **Interface nativa em Rust** ([GPUI](https://gpui.rs)): thread do Claude, editor com os arquivos
+  remotos, árvore de arquivos e terminal remoto interativo.
+- **Aceite explícito** com código de verificação, **modos de acesso** aplicados pelo host e
+  registro de atividade ao vivo.
+- **Office sem Office:** lê e altera `.xlsx` e `.docx` e lê PDF direto no host.
+- **Controle da tela opcional**, por acessibilidade (UI Automation e AX), com capturas só quando
+  necessário.
+- **Transferência de arquivos**, **conversas salvas** que podem ser retomadas e **atualização
+  automática**.
+
+## Capturas de tela
+
+| Tela inicial | Pedido de acesso no host |
+|---|---|
+| <img src="docs/screenshots/home.png" alt="Tela inicial com o ID, a conexão e o cartão do Claude" width="440"> | <img src="docs/screenshots/approval.png" alt="Diálogo de aceite com o código de verificação" width="440"> |
+| **Conversa com ferramentas** | **Conversas salvas** |
+| <img src="docs/screenshots/tools.png" alt="Ferramentas executadas no computador remoto" width="440"> | <img src="docs/screenshots/history.png" alt="Conversa salva aberta para leitura" width="440"> |
+
+## Instalação
+
+Baixe o `.zip` da sua plataforma na [última release](https://github.com/baku01/RemoteClaudeDesk/releases/latest).
+
+| Plataforma | Arquivo | Como instalar |
+|---|---|---|
+| macOS (Apple Silicon) | `RemoteClaudeDesk-<versão>-macos-apple-silicon.zip` | Descompacte e mova `RemoteClaudeDesk.app` para Aplicativos. Na primeira vez, clique com o botão direito → **Abrir**. |
+| macOS (Intel) | `RemoteClaudeDesk-<versão>-macos-intel.zip` | Igual ao anterior. |
+| Windows (x64) | `RemoteClaudeDesk-<versão>-windows-x64.zip` | Descompacte e rode `RemoteClaudeDesk.exe`. O SmartScreen pode pedir "Executar assim mesmo". |
+
+O app do macOS é assinado com um certificado próprio do projeto
+(`packaging/macos/release-cert.pem`) e não é notarizado pela Apple.
+
+### Requisitos
+
+**No computador que controla**, um destes:
+
+- **Claude Code CLI** (recomendado), instalado e com login feito:
+
+  ```sh
+  curl -fsSL https://claude.ai/install.sh | bash    # ou: npm install -g @anthropic-ai/claude-code
+  claude                                            # entre na sua conta (/login) e saia
+  ```
+
+  O app procura o `claude` no `PATH` do seu shell de login e nos locais dos instaladores
+  (`~/.local/bin`, `~/.claude/local`, Homebrew, npm). Num lugar incomum, informe o caminho em
+  `RCD_CLAUDE_PATH`.
+- **Uma chave da API da Anthropic** ([console.anthropic.com](https://console.anthropic.com)),
+  cobrada por token.
+
+**No computador remoto:** só o RemoteClaudeDesk aberto. Ele não precisa de Claude, Office ou
+Python.
+
+**Permissões**, pedidas ao abrir o app. O que faltar aparece na tela inicial, com o botão que
+resolve:
+
+- **macOS:** Rede Local e as pastas Mesa, Documentos e Transferências. Para o controle da tela,
+  também Acessibilidade e Gravação de Tela (o botão "Permitir" do cartão abre os pedidos; reabra o
+  app depois de ativar).
+- **Windows:** a regra de entrada no firewall, que pede confirmação de administrador. O controle da
+  tela não pede permissão extra.
+
+## Primeiros passos
+
+1. **No computador remoto**, abra o app e informe o **ID de 9 dígitos** da tela inicial a quem vai
+   acessar.
+2. **No seu computador**, confira o cartão **Claude** da tela inicial. Ele deve mostrar
+   "Claude Code *x.y.z* pronto" ou, no modo API, "chave aceita".
+3. Digite o ID em **Conectar a outro computador** e clique em **Conectar**.
+4. **No remoto**, confira se o **código de verificação** é igual nas duas telas e clique em
+   **Aceitar acesso**. Se quiser, marque também "permitir controlar a tela".
+5. **Converse com o Claude.** Peça, por exemplo, "liste os arquivos grandes da pasta Downloads" ou
+   "corrija a fórmula da coluna C de vendas.xlsx". Cada ferramenta aparece na thread com o
+   resultado, e o host vê tudo no registro de atividade.
+6. Escolha **modelo**, **esforço** e **modo de acesso** na barra abaixo do campo de mensagem. O
+   remoto pode **Encerrar a sessão** a qualquer momento.
 
 ## Como funciona
 
 ```mermaid
 flowchart TB
-    subgraph Sua["Sua máquina (controlador)"]
-        APP["RemoteClaudeDesk"] -->|"POST /v1/messages (SSE)"| PROXY["Proxy do Claude Code (127.0.0.1:8788)"]
+    subgraph Sua["Seu computador (controlador)"]
+        APP["RemoteClaudeDesk"] <-->|"stream-json (stdin/stdout)<br>ferramentas via MCP"| CLI["Claude Code CLI<br>(claude -p)"]
+        APP -.->|"ou HTTPS"| API["API da Anthropic"]
     end
-    subgraph Remota["Máquina remota (host)"]
-        HOST["RemoteClaudeDesk"] --> FS["Arquivos, comandos e shell"]
+    subgraph Remota["Computador remoto (host)"]
+        HOST["RemoteClaudeDesk"] --> FS["Arquivos, comandos, Office e tela"]
     end
     APP <-->|"QUIC direto e criptografado (UDP 47800)"| HOST
     APP -.->|"só endereços"| DHT["DHT pública do BitTorrent"]
     HOST -.->|"só endereços"| DHT
 ```
 
-1. **Host** (a máquina acessada) mostra um ID de 9 dígitos. O ID vem de uma chave Ed25519 gerada uma
-   vez e guardada na pasta de configuração do usuário, então só quem tem a chave responde por ele.
-2. **Controlador** digita só o ID, sem endereço, e o app procura em todos os caminhos ao mesmo tempo:
-   rede local, IPv6 direto, *hole punching* IPv4 (os dois descobrem o endereço público por STUN e se
-   encontram na DHT), porta aberta no roteador (UPnP, PCP, NAT-PMP) e, se um dos NATs for simétrico,
-   o "paradoxo do aniversário". Fica o primeiro caminho que responder.
-3. O host mostra **Aceitar / Recusar** com o nome de quem pede, o tipo de caminho e um **código de
-   verificação**, que aparece igual na tela do controlador. Nada roda antes do aceite.
-4. Aceito, o controlador vira o *harness* do proxy do Claude Code: o Claude roda na sua máquina, com
-   o seu login, e cada ferramenta que ele chama (`read`, `write`, `edit`, `bash`, `list`, `grep`,
-   `glob` e as de Office) executa no host. O host vê tudo ao vivo no registro de atividade e pode **encerrar a sessão** a qualquer
-   momento.
+1. **O host mostra um ID de 9 dígitos.** O ID vem de uma chave Ed25519 gerada uma vez e guardada na
+   pasta de configuração do usuário, então só quem tem a chave responde por ele.
+2. **O controlador digita só o ID**, sem endereço, e o app tenta todos os caminhos ao mesmo tempo:
+   - rede local e IPv6 direto;
+   - *hole punching* IPv4: os dois descobrem o endereço público por STUN e se encontram na DHT;
+   - porta aberta no roteador (UPnP, PCP, NAT-PMP);
+   - se um dos NATs for simétrico, o "paradoxo do aniversário".
 
-**Proxy ou API da Anthropic.** No cartão "Claude" da tela inicial você escolhe onde o Claude roda:
+   Fica o primeiro caminho que responder.
+3. **O host decide.** Ele vê **Aceitar / Recusar** com o nome de quem pede, o tipo de caminho e um
+   **código de verificação**, que aparece igual na tela do controlador. Nada roda antes do aceite.
+4. **O Claude trabalha.** Ele roda no controlador, e cada ferramenta que chama (`read`, `write`,
+   `edit`, `bash`, `list`, `grep`, `glob`, as de Office e as de tela) executa no host. O host vê
+   tudo ao vivo e pode **encerrar a sessão** a qualquer momento.
 
-- **Proxy do Claude Code** (padrão): usa a sua assinatura do Claude. O proxy mantém a sessão do
-  Claude Code com cache e comprime resultados grandes.
-- **API da Anthropic**: chamadas diretas à Messages API, cobradas por token na sua chave (crie uma
-  em console.anthropic.com). A chave fica só neste computador, em `claude.json` na pasta de
-  configuração, com permissão de leitura só do seu usuário. Para gastar menos, o app pede *cache
-  automático* (o histórico já enviado é relido a 10% do preço a cada pedido, enquanto a conversa
-  não fica parada mais de 5 minutos), corta resultados de ferramentas em 50 mil caracteres (~12 mil
-  tokens) e orienta o Claude a ler arquivos em partes. Das imagens (capturas de tela e arquivos
-  lidos), só as 3 mais recentes continuam no histórico: as antigas viram uma nota, em lotes de 5, para o cache se refazer uma vez
-  por lote e não a cada captura. Em sobrecarga (429/529) tenta de novo até 3 vezes.
+### Onde o Claude roda
 
-A escolha vale a partir da próxima conexão. Nos dois modos, cada turno termina com uma linha de
-consumo: tokens de entrada (com a parte lida do cache, que custa 10%), de saída e o total da
-conversa. O esforço padrão é `medium`, o mesmo que a API usa no Opus 5.5; `high` ou mais faz o
-Claude pensar mais a cada pedido, e o raciocínio é cobrado como saída.
+No cartão **Claude** da tela inicial você escolhe entre duas opções. A escolha vale a partir da
+próxima conexão.
 
-As ferramentas seguem os nomes e formatos do DeepSeek Harness, então a compressão e a deduplicação
-de resultados do proxy funcionam. Quando o proxy comprime um resultado, ele guarda o original em
-`~/.claude-code-proxy/originals/` **na sua máquina**, e um `read` nesse caminho é atendido
-localmente.
+**Claude Code CLI** (padrão) usa o `claude` instalado no seu computador, com a sua conta e a sua
+assinatura do Claude. A integração segue a do Claude Agent SDK e do T3 Code:
+
+- **Processo:** o app inicia `claude -p` no modo `stream-json`, com um processo por conversa.
+- **Ferramentas:** o app as oferece como um **servidor MCP dentro do próprio processo**. O CLI
+  envia `tools/list` e `tools/call` como mensagens de controle, e o app executa cada chamada no
+  host.
+- **O que fica desligado:** as ferramentas próprias do CLI, os servidores MCP, as configurações, o
+  CLAUDE.md e as skills do seu computador. Tudo isso descreve a sua máquina, não a remota.
+- **Streaming:** texto, raciocínio e consumo chegam à thread enquanto o modelo escreve.
+- **Sessão:** o CLI guarda a conversa numa sessão própria. O ID dessa sessão é salvo com a
+  conversa, então **Retomar** continua de onde parou.
+- **Cancelar** encerra o processo. A próxima mensagem continua a mesma sessão (`--resume`).
+
+**API da Anthropic** faz chamadas diretas à Messages API, cobradas por token na sua chave. A chave
+fica só neste computador, em `claude.json` na pasta de configuração, com permissão de leitura só do
+seu usuário. Para gastar menos, o app:
+
+- pede *cache automático*: o histórico já enviado é relido a 10% do preço a cada pedido, enquanto a
+  conversa não fica parada mais de 5 minutos;
+- corta resultados de ferramentas em 50 mil caracteres (~12 mil tokens) e orienta o Claude a ler
+  arquivos em partes;
+- mantém só as 3 imagens mais recentes no histórico. As antigas viram uma nota, em lotes de 5, para
+  o cache se refazer uma vez por lote e não a cada captura;
+- em sobrecarga (429/529), tenta de novo até 3 vezes.
+
+Nos dois modos:
+
+- cada turno termina com uma linha de consumo: tokens de entrada (com a parte lida do cache), de
+  saída e o total da conversa;
+- o esforço padrão é `medium`. Com `high` ou mais, o Claude pensa mais a cada pedido, e o
+  raciocínio conta como saída.
+
+## Recursos em detalhe
 
 ### Modos de acesso
 
@@ -139,7 +261,7 @@ gravados ao lado e renomeados por cima, com permissão só do seu usuário.
 
 Na tela inicial, **Conversas salvas** lista as mais recentes. Clicar abre a conversa para leitura,
 sem conexão; **Retomar** conecta ao computador dela e, depois de aceita, o Claude continua de onde
-parou, com o histórico inteiro. O ícone de lixeira apaga a conversa.
+parou, com o histórico inteiro (no Claude Code CLI, na mesma sessão do CLI). O ícone de lixeira apaga a conversa.
 
 ### Controle da tela (opcional)
 
@@ -169,6 +291,8 @@ A leitura das janelas segue o [Windows-MCP](https://github.com/CursorTouch/Windo
 com o que mudou seguem o [cua-driver](https://github.com/trycua/cua); a redução das capturas segue
 o computer-use-demo da Anthropic. Todos MIT; os trechos adaptados citam a origem no código.
 
+## Segurança e privacidade
+
 **Sem relay.** Os dados da sessão só andam diretamente entre os dois computadores, por QUIC (TLS 1.3
 com as chaves dos dois aparelhos). A DHT e os servidores STUN só veem uns poucos bytes de endereços.
 O custo disso: quando os **dois** lados estão atrás de NAT simétrico, ou numa rede que bloqueia UDP,
@@ -178,29 +302,9 @@ o tipo de rede deste computador.
 **Contra falsificação:** o controlador só aceita a chave que corresponde ao ID digitado e lembra a
 chave de cada host já acessado (`known_hosts.json`); uma chave diferente para o mesmo ID é recusada.
 
-## Requisitos
+## Atualização automática
 
-- Na máquina que controla: o proxy do Claude Code (`PluginClaudeCodeHarness`, `npm start`) em
-  `http://127.0.0.1:8788`, com o `claude` instalado e autenticado, **ou** uma chave da API da
-  Anthropic.
-- Na máquina remota: só o RemoteClaudeDesk aberto.
-- **Permissões**, pedidas ao abrir o app (o que faltar aparece na tela inicial, com o botão que
-  resolve): no macOS, Rede Local e as pastas Mesa, Documentos e Transferências; no Windows, a regra
-  de entrada no firewall (pede confirmação de administrador). Para o controle da tela no macOS,
-  também Acessibilidade e Gravação de Tela (o botão "Permitir" do cartão abre os pedidos; reabra o
-  app depois de ativar). No Windows o controle da tela não pede permissão extra.
-
-## Instalação
-
-Baixe o `.zip` da sua plataforma em [Releases](../../releases/latest).
-
-- **macOS:** descompacte e mova `RemoteClaudeDesk.app` para Aplicativos. Na primeira vez, abra com
-  clique direito → Abrir: o app é assinado com um certificado próprio do projeto
-  (`packaging/macos/release-cert.pem`), não é notarizado pela Apple.
-- **Windows:** descompacte e rode `RemoteClaudeDesk.exe`. O SmartScreen pode pedir "Executar assim
-  mesmo".
-
-**Atualização automática:** o app consulta as releases deste repositório ao abrir e a cada 6 horas.
+O app consulta as releases deste repositório ao abrir e a cada 6 horas.
 Quando há versão nova, aparece **Atualizar para vX** na barra de status. O app baixa o executável
 da plataforma, confere o SHA-256 publicado na release e o troca pelo atual. A nova versão entra ao
 clicar em **Reiniciar**. Builds de desenvolvimento não se atualizam, e `RCD_NO_UPDATE=1` desliga a
@@ -215,38 +319,43 @@ clique em **Permitir** no cartão de permissões, ative de novo e reabra o app.
 A chave privada do certificado fica no secret `MACOS_SIGNING_KEY` do repositório. Sem ela, o CI
 recusa publicar uma release para macOS.
 
-## Configuração (variáveis de ambiente)
+## Configuração
+
+Tudo se ajusta pela interface. As variáveis de ambiente abaixo servem para casos especiais e
+prevalecem sobre a interface.
 
 | Variável | Padrão | Uso |
 |---|---|---|
-| `RCD_BACKEND` | o escolhido no app | `proxy` ou `anthropic`; prevalece sobre a escolha no app |
-| `RCD_PROXY_URL` | `http://127.0.0.1:8788` | Proxy do Claude Code |
-| `RCD_PROXY_TOKEN` | nenhum | Chave, se o proxy definir `CLAUDE_PROXY_TOKEN` |
+| `RCD_BACKEND` | o escolhido no app | `cli` ou `anthropic` |
+| `RCD_CLAUDE_PATH` | procurado no `PATH` | Caminho do executável `claude` |
 | `ANTHROPIC_API_KEY` | nenhum | Chave da API, quando nenhuma foi salva no app |
 | `ANTHROPIC_BASE_URL` | `https://api.anthropic.com` | Endereço da API |
-| `RCD_MODEL` | `claude-opus-5-5` | Modelo inicial (também trocável na barra de status) |
-| `RCD_EFFORT` | `medium` | Esforço inicial: `low` a `max` |
+| `RCD_MODEL` | `claude-opus-5-5` | Modelo inicial (`claude-opus-5-5`, `claude-sonnet-5-5`, `claude-haiku-5-5`) |
+| `RCD_EFFORT` | `medium` | Esforço inicial: `low`, `medium`, `high`, `xhigh` ou `max` |
 | `RCD_PORT` | `47800` | Porta UDP do app (se estiver ocupada, usa qualquer uma livre) |
 | `RCD_ROOT` | pasta do usuário | Diretório de trabalho do host |
-| `RCD_CONFIG_DIR` | pasta de configuração do sistema | Onde ficam o ID (`identity.json`), a escolha do Claude (`claude.json`) e as conversas salvas (`sessions/`) |
+| `RCD_CONFIG_DIR` | pasta de configuração do sistema | Onde ficam o ID (`identity.json`), a escolha do Claude (`claude.json`), as conversas salvas (`sessions/`) e a pasta de trabalho do CLI (`claude-code/`) |
 | `RCD_NO_UPDATE` | — | Desliga a atualização automática |
 
 ## Desenvolvimento
 
 ```sh
-cargo test -p rcd-core                                   # protocolo, ferramentas, host/controlador, agente
-cargo run -p rcd-core --example proxy_smoke              # ponta a ponta contra o proxy real (usa a assinatura)
-cargo run -p rcd-app                                     # o app
+cargo test -p rcd-core                          # protocolo, rede, ferramentas, host/controlador, agente
+cargo run -p rcd-core --example claude_smoke    # ponta a ponta com o Claude real (CLI, ou API com RCD_BACKEND=anthropic)
+cargo run -p rcd-app                            # o app
 ```
 
-- `crates/rcd-core`: tudo o que não é janela, testado sem GPUI: protocolo, ID, rede (`net`:
-  STUN, DHT, hole punching, mapeamento de porta, QUIC), descoberta na rede local, host (aceite,
-  ferramentas, PTY), controlador, loop do agente, permissões e atualizador.
-- `crates/rcd-app`: a interface em GPUI (thread, editor, árvore, terminal e diálogo de aceite).
+| Crate | Conteúdo |
+|---|---|
+| `crates/rcd-core` | Tudo o que não é janela, testado sem GPUI. Inclui protocolo, ID e rede (`net`: STUN, DHT, hole punching, mapeamento de porta, QUIC). Também descoberta na rede local, host (aceite, ferramentas, PTY) e controlador. E ainda o agente (`agent`: API da Anthropic; `agent/cli`: Claude Code CLI), permissões e atualizador. |
+| `crates/rcd-app` | A interface em GPUI: thread, editor, árvore, terminal, transferências e diálogo de aceite. |
 
-No macOS, o build usa a feature `runtime_shaders` do GPUI e precisa só das Command Line Tools.
-No Windows, precisa do Windows SDK (o `fxc.exe`); se o GPUI não o encontrar, defina
-`GPUI_FXC_PATH`.
+Os testes de ponta a ponta (`crates/rcd-core/tests/e2e.rs`) sobem host e controlador reais na
+mesma máquina. Eles também exercitam o agente contra uma Messages API falsa e contra um `claude`
+falso que fala o `stream-json` do CLI.
+
+No macOS, o build usa a feature `runtime_shaders` do GPUI e precisa só das Command Line Tools. No
+Windows, precisa do Windows SDK (o `fxc.exe`). Se o GPUI não o encontrar, defina `GPUI_FXC_PATH`.
 
 ## Releases
 
@@ -264,3 +373,7 @@ que o atualizador usa. Pull requests só passam pelas verificações.
 
 Para ver qual seria a próxima versão: `scripts/next-version.sh` (com as tags atualizadas, `git
 fetch --tags`).
+
+## Licença
+
+MIT. Veja o campo `license` em [`Cargo.toml`](Cargo.toml).
