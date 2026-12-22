@@ -380,6 +380,32 @@ async fn lan_session_runs_tools_terminal_and_can_be_ended() {
     exercise_session(pair, dir.path(), session, info, session_events, events).await;
 }
 
+/// A host already visited is reached at its last address, with no search at all: this is what
+/// connects quickly to another subnet, where broadcasts do not arrive.
+#[tokio::test]
+async fn reconnects_to_the_last_known_address() {
+    let dir = tempfile::tempdir().unwrap();
+    let (pair, events) = lan_pair(dir.path());
+    let (mut events, _codes) = decide(events, true);
+    let first = step("first connect", connect(&pair.controller, &pair.id(), &Statuses::default()))
+        .await
+        .unwrap();
+    assert!(!identity::known_addresses::load(&pair.id()).is_empty());
+    drop(first);
+    step("first session over", async {
+        while !matches!(events.recv().await, Some(HostEvent::SessionEnded { .. }) | None) {}
+    })
+    .await;
+    // The host takes the next session once the old connection is gone.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let blind = Node::start(Identity::generate(), config(false, None, DhtMode::Off, vec![])).unwrap();
+    let statuses = Statuses::default();
+    let (session, _info, _events) = step("reconnect", connect(&blind, &pair.id(), &statuses)).await.unwrap();
+    assert_eq!(session.path(), net::PathKind::Lan);
+    assert!(!statuses.lock().unwrap().iter().any(|s| matches!(s, ConnectStatus::Found { .. })));
+}
+
 /// No broadcast discovery: the controller only has the ID, finds the host's record on a DHT
 /// (a local testnet here, the BitTorrent DHT in the app), knocks, and both punch towards the
 /// addresses STUN reported.

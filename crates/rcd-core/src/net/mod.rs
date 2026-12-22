@@ -2,9 +2,13 @@
 //! computers; the DHT and STUN servers only see a few hundred bytes of addresses.
 //!
 //! One UDP socket per app carries QUIC (TLS 1.3 with the device keys) and the packets that
-//! open the way. Connecting tries everything at once and keeps the first path that answers:
+//! open the way. Connecting tries everything at once. A path counts as open when a probe of ours
+//! is acknowledged on it, which proves both directions; the paths found then race for the QUIC
+//! handshake (`paths`), so one that turns out not to work costs nothing but its turn.
 //!
-//! 1. **Local network**: broadcast discovery (`discovery`), then QUIC straight to the host.
+//! 1. **Local network**: broadcast discovery (`discovery`), then QUIC straight to the host. A
+//!    host in another subnet, which broadcasts do not reach, is found by its local addresses in
+//!    the DHT record, or by where it was last time (`identity::known_addresses`).
 //! 2. **IPv6**: global IPv6 addresses go in the DHT record; probes from both sides get through
 //!    the routers' firewalls.
 //! 3. **IPv4 hole punching**: each side learns its public address from STUN and they meet in
@@ -16,6 +20,7 @@
 //!    as impossible rather than attempted.
 
 pub mod netlog;
+mod paths;
 pub mod portmap;
 pub mod punch;
 pub mod rendezvous;
@@ -37,6 +42,7 @@ use tokio::task::{JoinHandle, JoinSet};
 
 use crate::discovery;
 use crate::identity::{self, Identity};
+use paths::{Heard, Paths};
 use rendezvous::{Record, Rendezvous};
 use socket::MuxSocket;
 use wire::Nonce;
@@ -49,8 +55,21 @@ const HANDSHAKE_TIME: Duration = Duration::from_secs(10);
 const REFRESH_EVERY: Duration = Duration::from_secs(25);
 /// Host records are republished at least this often (BEP 44 items expire after ~2 h).
 const REPUBLISH_EVERY: Duration = Duration::from_secs(10 * 60);
-const KNOCK_POLL: Duration = Duration::from_secs(2);
+const KNOCK_POLL: Duration = Duration::from_secs(1);
+/// How long the local network gets before "not found" there counts; the search goes on after it.
 const LAN_DISCOVERY_TIME: Duration = Duration::from_secs(2);
+/// The knock waits this long for the local network to answer first, which needs none.
+const KNOCK_DELAY: Duration = Duration::from_millis(400);
+/// DHT lookups for a host before concluding it is not there, and the most they may take.
+const HOST_LOOKUPS: u32 = 2;
+const HOST_LOOKUP_TIME: Duration = Duration::from_secs(20);
+/// The next STUN or DHT try after one failed.
+const RETRY_EVERY: Duration = Duration::from_secs(5);
+/// STUN rounds without any answer before believing it. Satellite links (Starlink) drop
+/// everything for a few seconds when they change satellites; that is not a blocked network.
+const MAX_STUN_MISSES: u32 = 3;
+/// How often to look whether this computer changed networks.
+const NETWORK_POLL: Duration = Duration::from_secs(3);
 
 /// How this network's NAT behaves, as far as STUN can tell.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -226,6 +245,8 @@ pub struct Connected {
     /// The extra socket's endpoint when the birthday paradox opened the path; the connection
     /// lives on it.
     pub endpoint: Option<quinn::Endpoint>,
+    /// Where the host can be tried first next time.
+    pub addresses: Vec<SocketAddr>,
 }
 
 /// Aborts the node's background tasks when the last `Node` handle goes away.
@@ -245,10 +266,11 @@ struct Inner {
     dual_stack: bool,
     status: watch::Sender<NetStatus>,
     refresh_now: Notify,
+    network_changed: Notify,
     rendezvous: Option<Rendezvous>,
     stun_waiters: Mutex<HashMap<stun::TransactionId, oneshot::Sender<SocketAddr>>>,
-    /// Probes and acks for an attempt's nonce: "this address answered".
-    path_waiters: Mutex<HashMap<Nonce, mpsc::UnboundedSender<SocketAddr>>>,
+    /// Probes and acks for an attempt's nonce.
+    path_waiters: Mutex<HashMap<Nonce, mpsc::UnboundedSender<Heard>>>,
     incoming_tx: mpsc::UnboundedSender<quinn::Incoming>,
     incoming_rx: Mutex<Option<mpsc::UnboundedReceiver<quinn::Incoming>>>,
     log: netlog::NetLog,
@@ -304,6 +326,7 @@ impl Node {
             dual_stack: local.is_ipv6(),
             status: watch::channel(status).0,
             refresh_now: Notify::new(),
+            network_changed: Notify::new(),
             rendezvous,
             stun_waiters: Mutex::new(HashMap::new()),
             path_waiters: Mutex::new(HashMap::new()),
@@ -336,9 +359,15 @@ impl Node {
                 tasks.push(tokio::spawn(watch_knocks(inner.clone())));
             }
             if let Some(dport) = inner.config.discovery_port {
-                let (id, key, port) = (inner.identity.id.clone(), inner.identity.public_key(), inner.port);
+                let inner = inner.clone();
                 tasks.push(tokio::spawn(async move {
-                    let _ = discovery::respond(id, key, port, dport).await;
+                    loop {
+                        let (id, key) = (inner.identity.id.clone(), inner.identity.public_key());
+                        if let Err(e) = discovery::respond(id, key, inner.port, dport).await {
+                            netlog!(inner, "not answering LAN discovery on UDP {dport}: {e:#}");
+                        }
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                    }
                 }));
             }
         }
@@ -358,6 +387,11 @@ impl Node {
 
     pub fn status(&self) -> watch::Receiver<NetStatus> {
         self.inner.status.subscribe()
+    }
+
+    /// One line in the network log.
+    pub(crate) fn log(&self, args: std::fmt::Arguments) {
+        self.inner.log.write(args);
     }
 
     /// Incoming QUIC connections (the host takes this once).
@@ -400,37 +434,90 @@ impl Node {
             /// macOS refused the LAN broadcast (no Local Network permission).
             LanBlocked,
         }
+        // This computer's own addresses may have changed since the last refresh.
+        inner.refresh_now.notify_one();
         let (found_tx, mut found_rx) = mpsc::unbounded_channel();
         let mut work = JoinSet::new();
+        let mut host_key: Option<[u8; 32]> = None;
+
+        // Where it was last time, right away: the search below takes seconds.
+        let known = identity::known_addresses::load(id);
+        if let (false, Some(key)) = (known.is_empty(), identity::known_hosts::pinned(id)) {
+            host_key = Some(key);
+            let targets = routable(&known, &inner.our_ips());
+            netlog!(
+                inner,
+                "connect nonce={} probing last known addresses {targets:?}",
+                netlog::short(&nonce)
+            );
+            work.spawn(punch::probe(inner.socket.clone(), targets, nonce, CONNECT_TIME));
+        }
         let mut sources = 0;
         if let Some(dport) = inner.config.discovery_port {
             sources += 1;
             let (id, tx) = (id.to_string(), found_tx.clone());
             work.spawn(async move {
-                let _ = tx.send(match discovery::discover(&id, dport, LAN_DISCOVERY_TIME).await {
-                    Ok(Some((addr, key))) => Found::Lan(addr, key),
-                    Ok(None) => Found::Missing,
-                    Err(e) if e.to_string() == discovery::LOCAL_NETWORK_BLOCKED => Found::LanBlocked,
-                    Err(_) => Found::Missing,
-                });
+                let mut reported = false;
+                // Goes on after "not found": Wi-Fi loses broadcasts, and macOS may only now be
+                // asking the user for the Local Network permission.
+                loop {
+                    let found = match discovery::discover(&id, dport, LAN_DISCOVERY_TIME).await {
+                        Ok(Some((addr, key))) => Found::Lan(addr, key),
+                        Err(e) if e.to_string() == discovery::LOCAL_NETWORK_BLOCKED => Found::LanBlocked,
+                        _ => Found::Missing,
+                    };
+                    let done = matches!(found, Found::Lan(..));
+                    if done || !reported {
+                        let _ = tx.send(found);
+                    }
+                    if done {
+                        return;
+                    }
+                    reported = true;
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
             });
         }
         if let Some(rv) = inner.rendezvous.clone() {
             sources += 1;
             let (id, tx) = (id.to_string(), found_tx.clone());
             work.spawn(async move {
-                let found = rv.find_host(&id).await;
-                let _ = tx.send(found.map_or(Found::Missing, |r| Found::Dht(Box::new(r))));
+                let search = async {
+                    for _ in 0..HOST_LOOKUPS {
+                        let report = |r: Record| {
+                            let _ = tx.send(Found::Dht(Box::new(r)));
+                        };
+                        if rv.find_host(&id, report).await {
+                            return true;
+                        }
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                    false
+                };
+                if !tokio::time::timeout(HOST_LOOKUP_TIME, search).await.unwrap_or(false) {
+                    let _ = tx.send(Found::Missing);
+                }
             });
+            // Not part of `work`: a path that opens early (an open NAT) ends the attempt and
+            // aborts `work`, and a half-written knock helps nobody.
+            let delay = if inner.config.discovery_port.is_some() {
+                KNOCK_DELAY
+            } else {
+                Duration::ZERO
+            };
+            tokio::spawn(inner.clone().knock(id.to_string(), nonce, delay));
         }
-        drop(found_tx);
 
         let (opened_tx, mut opened_rx) = mpsc::unbounded_channel::<punch::Opened>();
-        let deadline = tokio::time::Instant::now() + CONNECT_TIME;
-        let mut host_key: Option<[u8; 32]> = None;
+        let mut deadline = tokio::time::Instant::now() + CONNECT_TIME;
+        let mut extended = false;
         let mut remote: Option<Record> = None;
+        let mut found_any = false;
         let mut missing = 0;
         let mut lan_blocked = false;
+        let mut paths = Paths::default();
+        let mut handshakes: JoinSet<(SocketAddr, Result<Connected>)> = JoinSet::new();
+        let mut last_error: Option<anyhow::Error> = None;
         let with_hint = |reason: String, lan_blocked: bool| {
             if lan_blocked {
                 anyhow!("{reason}\n\n{}", discovery::LOCAL_NETWORK_BLOCKED)
@@ -439,13 +526,21 @@ impl Node {
             }
         };
         loop {
+            if sources > 0 && missing >= sources && !found_any && paths.is_empty() && handshakes.is_empty() {
+                let reason = inner.not_found_reason(id).await;
+                netlog!(inner, "connect nonce={} not found: {reason}", netlog::short(&nonce));
+                return Err(with_hint(reason, lan_blocked));
+            }
+            let next_start = paths.next_start();
             tokio::select! {
                 Some(found) = found_rx.recv() => match found {
                     Found::Lan(addr, key) => {
                         netlog!(inner, "connect nonce={} found on LAN at {addr} after {:.1}s", netlog::short(&nonce), started.elapsed().as_secs_f32());
+                        identity::known_hosts::check(id, &key).map_err(|e| anyhow!(e))?;
                         host_key.get_or_insert(key);
+                        found_any = true;
                         progress(Progress::Found { lan: true });
-                        work.spawn(punch::probe(inner.socket.clone(), vec![addr], nonce, punch::PUNCH_TIME));
+                        work.spawn(punch::probe(inner.socket.clone(), vec![addr], nonce, CONNECT_TIME));
                     }
                     Found::Dht(record) => {
                         netlog!(
@@ -459,39 +554,61 @@ impl Node {
                             rendezvous::now_secs().abs_diff(record.time)
                         );
                         let Some(key) = record.public_key() else { continue };
+                        identity::known_hosts::check(id, &key).map_err(|e| anyhow!(e))?;
                         host_key.get_or_insert(key);
+                        found_any = true;
                         progress(Progress::Found { lan: false });
-                        inner.start_internet_attempt(id, &record, nonce, &mut work, opened_tx.clone()).await;
+                        inner.punch_towards(&record, nonce, CONNECT_TIME, &mut work, Some(opened_tx.clone()));
                         remote = Some(*record);
                     }
                     Found::Missing | Found::LanBlocked => {
                         netlog!(inner, "connect nonce={} one source found nothing (lan_blocked={}) after {:.1}s", netlog::short(&nonce), matches!(found, Found::LanBlocked), started.elapsed().as_secs_f32());
                         lan_blocked |= matches!(found, Found::LanBlocked);
                         missing += 1;
-                        if missing == sources && host_key.is_none() {
-                            let reason = inner.not_found_reason(id).await;
-                            netlog!(inner, "connect nonce={} not found: {reason}", netlog::short(&nonce));
-                            return Err(with_hint(reason, lan_blocked));
-                        }
                     }
                 },
-                Some(from) = path_rx.recv() => {
-                    netlog!(inner, "connect nonce={} path answered from {from} after {:.1}s", netlog::short(&nonce), started.elapsed().as_secs_f32());
-                    if let Some(key) = host_key {
-                        return inner.logged(nonce, inner.finish(id, key, from, None, &progress).await);
-                    }
-                }
+                Some(heard) = path_rx.recv() => paths.heard(heard, tokio::time::Instant::now()),
                 Some(opened) = opened_rx.recv() => {
                     netlog!(inner, "connect nonce={} birthday path answered from {} after {:.1}s", netlog::short(&nonce), opened.from, started.elapsed().as_secs_f32());
-                    if let Some(key) = host_key {
-                        return inner.logged(nonce, inner.finish(id, key, opened.from, opened.socket, &progress).await);
-                    }
+                    paths.opened(opened, tokio::time::Instant::now());
                 }
+                _ = tokio::time::sleep_until(next_start.unwrap_or(deadline)), if next_start.is_some() => {
+                    let (Some(key), Some(path)) = (host_key, paths.start(tokio::time::Instant::now())) else { continue };
+                    netlog!(inner, "connect nonce={} trying {} after {:.1}s", netlog::short(&nonce), path.from, started.elapsed().as_secs_f32());
+                    progress(Progress::Connecting(path.from));
+                    let (this, id) = (inner.clone(), id.to_string());
+                    handshakes.spawn(async move { (path.from, this.finish(&id, key, path.from, path.socket).await) });
+                }
+                Some(done) = handshakes.join_next() => match done {
+                    Ok((to, Ok(mut connected))) => {
+                        netlog!(inner, "connect nonce={} connected to {to} ({:?}) after {:.1}s", netlog::short(&nonce), connected.path, started.elapsed().as_secs_f32());
+                        let others = remote.map_or(known, |r| r.candidates);
+                        // A birthday path's address only ever worked for that one socket.
+                        let winner = connected.endpoint.is_none().then_some(to);
+                        let mut seen = HashSet::new();
+                        connected.addresses = winner.into_iter().chain(others).filter(|a| seen.insert(*a)).take(rendezvous::MAX_CANDIDATES).collect();
+                        return Ok(connected);
+                    }
+                    Ok((to, Err(e))) => {
+                        netlog!(inner, "connect nonce={} {to} did not work: {e:#}", netlog::short(&nonce));
+                        paths.failed(to);
+                        last_error = Some(e);
+                    }
+                    Err(_) => {}
+                },
                 _ = tokio::time::sleep_until(deadline) => {
-                    let reason = if host_key.is_none() {
-                        inner.not_found_reason(id).await
-                    } else {
+                    // A handshake that has just started still gets its time.
+                    if !handshakes.is_empty() && !extended {
+                        extended = true;
+                        deadline += HANDSHAKE_TIME;
+                        continue;
+                    }
+                    let reason = if let Some(e) = last_error {
+                        format!("{e:#}")
+                    } else if found_any {
                         inner.no_path_reason(remote.as_ref())
+                    } else {
+                        inner.not_found_reason(id).await
                     };
                     netlog!(inner, "connect nonce={} gave up after {:.1}s: {}", netlog::short(&nonce), started.elapsed().as_secs_f32(), reason.replace('\n', " "));
                     return Err(with_hint(reason, lan_blocked));
@@ -510,135 +627,120 @@ impl Drop for Unregister {
 }
 
 impl Inner {
-    /// Logs how an attempt that found a path ended.
-    fn logged(&self, nonce: Nonce, result: Result<Connected>) -> Result<Connected> {
-        match &result {
-            Ok(c) => netlog!(
-                self,
-                "connect nonce={} connected to {} ({:?})",
-                netlog::short(&nonce),
-                c.conn.remote_address(),
-                c.path
-            ),
-            Err(e) => netlog!(self, "connect nonce={} secure connection failed: {e:#}", netlog::short(&nonce)),
-        }
-        result
-    }
-
     fn nat(&self) -> NatKind {
         self.status.borrow().nat
     }
 
-    /// Publishes the knock and starts every way of punching towards the host's addresses.
-    async fn start_internet_attempt(
-        self: &Arc<Self>,
-        id: &str,
-        host: &Record,
-        nonce: Nonce,
-        work: &mut JoinSet<()>,
-        opened: mpsc::UnboundedSender<punch::Opened>,
-    ) {
-        if !self.status.borrow().refreshed {
-            refresh(self).await;
-        }
-        if let Some(rv) = &self.rendezvous {
-            let status = self.status.borrow().clone();
-            let mut knock = Record::new(
-                &self.identity,
-                status.nat,
-                status.public_v4.map(|a| a.ip()),
-                status.candidates.clone(),
-            );
-            knock.nonce = Some(hex(&nonce));
-            if let Ok(value) = knock.encode(&self.identity) {
-                // Not part of `work`: a path that opens early (an open NAT, the LAN) ends the
-                // attempt and aborts `work`, and a half-written knock helps nobody.
-                let (rv, id, this) = (rv.clone(), id.to_string(), self.clone());
-                tokio::spawn(async move {
-                    let t = Instant::now();
-                    let result = rv.publish(&id, rendezvous::KNOCK_SALT, value).await;
-                    netlog!(
-                        this,
-                        "knock nonce={} published to the DHT in {:.1}s: {}",
-                        netlog::short(&nonce),
-                        t.elapsed().as_secs_f32(),
-                        result.as_ref().map_or_else(|e| format!("error {e:#}"), |_| "ok".into())
-                    );
-                });
-            }
-        }
-        self.punch_towards(host, nonce, work, Some(opened));
+    /// Our addresses in the families the socket can send to.
+    fn our_ips(&self) -> Vec<IpAddr> {
+        local_ips().into_iter().filter(|ip| self.dual_stack || ip.is_ipv4()).collect()
     }
 
-    /// The punching both sides do once they know each other's record. `opened` receives paths
-    /// found by our own extra sockets (controller as the hard side); the host's go straight to
-    /// its incoming connections.
+    /// Waits for the first STUN round, within reason.
+    async fn refreshed(&self) {
+        let mut status = self.status.subscribe();
+        let _ = tokio::time::timeout(Duration::from_secs(5), status.wait_for(|s| s.refreshed)).await;
+    }
+
+    /// Tells the host, through the DHT, to punch towards us. Starts with the attempt rather than
+    /// after finding the host, since writing to the DHT takes seconds, and tries again while the
+    /// attempt goes on: without the knock, a host behind a NAT or firewall never answers.
+    async fn knock(self: Arc<Self>, id: String, nonce: Nonce, delay: Duration) {
+        let Some(rv) = self.rendezvous.clone() else { return };
+        let attempt_over = || !self.path_waiters.lock().unwrap().contains_key(&nonce);
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+            if attempt_over() {
+                return;
+            }
+        }
+        self.refreshed().await;
+        let status = self.status.borrow().clone();
+        let mut knock = Record::new(&self.identity, status.nat, status.public_v4.map(|a| a.ip()), status.candidates);
+        knock.nonce = Some(hex(&nonce));
+        let Ok(value) = knock.encode(&self.identity) else { return };
+        loop {
+            let t = Instant::now();
+            let result = rv.publish(&id, rendezvous::KNOCK_SALT, value.clone()).await;
+            netlog!(
+                self,
+                "knock nonce={} published to the DHT in {:.1}s: {}",
+                netlog::short(&nonce),
+                t.elapsed().as_secs_f32(),
+                result.as_ref().map_or_else(|e| format!("error {e:#}"), |_| "ok".into())
+            );
+            if result.is_ok() || attempt_over() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+
+    /// The punching both sides do once they know each other's record, for `time`. `opened`
+    /// receives paths found by our own extra sockets (controller as the hard side); the host's go
+    /// straight to its incoming connections.
     fn punch_towards(
         self: &Arc<Self>,
         remote: &Record,
         nonce: Nonce,
+        time: Duration,
         work: &mut JoinSet<()>,
         opened: Option<mpsc::UnboundedSender<punch::Opened>>,
     ) {
-        let (ours, theirs) = (self.nat(), remote.nat);
-        let our_ips = if self.dual_stack {
-            local_ips()
-        } else {
-            local_ips().into_iter().filter(IpAddr::is_ipv4).collect()
-        };
-        let targets = routable(&remote.candidates, &our_ips);
-        let spray = theirs == NatKind::Symmetric && ours != NatKind::Symmetric && remote.public_ip.is_some();
-        let hard = ours == NatKind::Symmetric && theirs != NatKind::Symmetric && remote.public_ip.is_some();
+        let targets = routable(&remote.candidates, &self.our_ips());
         netlog!(
             self,
-            "punch nonce={} ours={ours:?} theirs={theirs:?} probing {targets:?} for {}s{}{}",
+            "punch nonce={} theirs={:?} probing {targets:?} for {}s",
             netlog::short(&nonce),
-            punch::PUNCH_TIME.as_secs(),
-            if spray {
-                ", spraying their ports (birthday, easy side)"
-            } else {
-                ""
-            },
-            if hard {
-                ", opening extra sockets (birthday, hard side)"
-            } else {
-                ""
-            },
+            remote.nat,
+            time.as_secs()
         );
-        work.spawn(punch::probe(self.socket.clone(), targets, nonce, punch::PUNCH_TIME));
+        work.spawn(punch::probe(self.socket.clone(), targets, nonce, time));
+
+        // The birthday paradox needs to know our own NAT, which STUN may still be finding out.
         let Some(their_ip) = remote.public_ip else { return };
-        let their_public = remote.candidates.iter().copied().find(|c| c.ip() == their_ip);
-        if theirs == NatKind::Symmetric && ours != NatKind::Symmetric {
-            work.spawn(punch::spray(
-                self.socket.clone(),
-                their_ip,
-                their_public.map(|a| a.port()),
-                nonce,
-                punch::SPRAY_RATE,
-                punch::PUNCH_TIME,
-            ));
-        }
-        if ours == NatKind::Symmetric && theirs != NatKind::Symmetric {
-            let Some(target) = their_public else { return };
-            let this = self.clone();
-            work.spawn(async move {
-                let Some(found) = punch::hard_side(target, nonce, punch::HARD_SOCKETS, punch::PUNCH_TIME).await else {
+        let (this, remote) = (self.clone(), remote.clone());
+        work.spawn(async move {
+            this.refreshed().await;
+            match (this.nat(), remote.nat) {
+                (NatKind::Symmetric, NatKind::Symmetric) => {}
+                (_, NatKind::Symmetric) => {
+                    let targets = spray_targets(&remote);
                     netlog!(
                         this,
-                        "punch nonce={} hard side: nothing reached our extra sockets",
+                        "punch nonce={} spraying the ports of {targets:?} (birthday, easy side)",
                         netlog::short(&nonce)
                     );
-                    return;
-                };
-                netlog!(this, "punch nonce={} hard side: reached from {}", netlog::short(&nonce), found.from);
-                match opened {
-                    Some(tx) => {
-                        let _ = tx.send(found);
-                    }
-                    None => this.serve_extra_socket(found).await,
+                    punch::spray(this.socket.clone(), targets, nonce, punch::SPRAY_RATE, time).await;
                 }
-            });
-        }
+                (NatKind::Symmetric, _) => {
+                    let Some(target) = remote.candidates.iter().copied().find(|c| c.ip() == their_ip) else {
+                        return;
+                    };
+                    netlog!(
+                        this,
+                        "punch nonce={} opening extra sockets towards {target} (birthday, hard side)",
+                        netlog::short(&nonce)
+                    );
+                    let Some(found) = punch::hard_side(target, nonce, punch::HARD_SOCKETS, time).await else {
+                        netlog!(
+                            this,
+                            "punch nonce={} hard side: nothing reached our extra sockets",
+                            netlog::short(&nonce)
+                        );
+                        return;
+                    };
+                    netlog!(this, "punch nonce={} hard side: reached from {}", netlog::short(&nonce), found.from);
+                    match opened {
+                        Some(tx) => {
+                            let _ = tx.send(found);
+                        }
+                        None => this.serve_extra_socket(found).await,
+                    }
+                }
+                _ => {}
+            }
+        });
     }
 
     /// Host as the hard side: QUIC is served on the extra socket that the controller reached,
@@ -663,16 +765,7 @@ impl Inner {
         }
     }
 
-    async fn finish(
-        &self,
-        id: &str,
-        host_key: [u8; 32],
-        to: SocketAddr,
-        extra_socket: Option<std::net::UdpSocket>,
-        progress: &impl Fn(Progress),
-    ) -> Result<Connected> {
-        identity::known_hosts::check(id, &host_key).map_err(|e| anyhow!(e))?;
-        progress(Progress::Connecting(to));
+    async fn finish(&self, id: &str, host_key: [u8; 32], to: SocketAddr, extra_socket: Option<std::net::UdpSocket>) -> Result<Connected> {
         let config = tls::client_config(&self.identity, host_key)?;
         let birthday = extra_socket.is_some();
         let endpoint = match extra_socket {
@@ -703,6 +796,7 @@ impl Inner {
             host_key,
             path: PathKind::of(to, birthday),
             endpoint,
+            addresses: Vec::new(),
         })
     }
 
@@ -802,8 +896,9 @@ fn parse_hex_nonce(s: &str) -> Option<Nonce> {
     Some(nonce)
 }
 
-/// Routes our datagrams: STUN answers to whoever asked, probes get an ack, and both probes
-/// and acks tell a waiting attempt that a path is open.
+/// Routes our datagrams: STUN answers to whoever asked, probes get an ack, and both tell a waiting
+/// attempt where they came from. An attempt also probes back whoever probes it: that address may
+/// be one it did not know (a NAT chose it), and only an ack proves our packets get there.
 async fn dispatch(inner: Arc<Inner>, mut side: socket::SideRx) {
     // First probe/ack per (sender, kind, nonce) is logged; a punch sends five per second.
     let mut logged: HashSet<(SocketAddr, u8, Nonce)> = HashSet::new();
@@ -828,11 +923,21 @@ async fn dispatch(inner: Arc<Inner>, mut side: socket::SideRx) {
                 if waiting { " (our attempt)" } else { "" }
             );
         }
+        let ours = match inner.path_waiters.lock().unwrap().get(&nonce) {
+            Some(tx) => {
+                let _ = tx.send(Heard {
+                    from,
+                    verified: kind == wire::ACK,
+                });
+                true
+            }
+            None => false,
+        };
         if kind == wire::PROBE {
             let _ = inner.socket.send_raw(from, &wire::encode(wire::ACK, &nonce)).await;
-        }
-        if let Some(tx) = inner.path_waiters.lock().unwrap().get(&nonce) {
-            let _ = tx.send(from);
+            if ours {
+                let _ = inner.socket.send_raw(from, &wire::encode(wire::PROBE, &nonce)).await;
+            }
         }
     }
 }
@@ -863,11 +968,55 @@ fn classify(answers: &[(IpAddr, SocketAddr)], local_ips: &[IpAddr], asked: bool)
     }
 }
 
+/// What to believe after a STUN round that saw `now` (NAT and public address), when the round
+/// before it saw `before`. On the same network a round with no answers is most likely a short
+/// outage, and one with a single answer cannot tell the NAT's kind: neither says it changed.
+fn settle(
+    before: (NatKind, Option<SocketAddr>),
+    now: (NatKind, Option<SocketAddr>),
+    same_network: bool,
+    misses: u32,
+) -> (NatKind, Option<SocketAddr>) {
+    if !same_network || matches!(before.0, NatKind::Unknown | NatKind::Blocked) {
+        return now;
+    }
+    match now {
+        (_, None) if misses < MAX_STUN_MISSES => before,
+        (NatKind::Unknown, Some(seen)) => (before.0, Some(seen)),
+        _ => now,
+    }
+}
+
+/// Whether an IPv4 address means anything on the internet.
+fn is_public_v4(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            !(v4.is_private() || v4.is_loopback() || v4.is_link_local() || v4.is_unspecified() || v4.is_multicast() || is_cgnat(v4))
+        }
+        IpAddr::V6(_) => false,
+    }
+}
+
+/// The public addresses a computer behind a symmetric NAT was seen with, one per IP.
+fn spray_targets(remote: &Record) -> Vec<(IpAddr, Option<u16>)> {
+    let port_of = |ip: IpAddr| remote.candidates.iter().find(|c| c.ip() == ip).map(|c| c.port());
+    let ips = remote
+        .public_ip
+        .into_iter()
+        .chain(remote.candidates.iter().map(|c| c.ip()).filter(|ip| is_public_v4(*ip)));
+    let mut seen = HashSet::new();
+    ips.filter(|ip| seen.insert(*ip)).map(|ip| (ip, port_of(ip))).collect()
+}
+
 /// Addresses the other side should try, best first, at most `rendezvous::MAX_CANDIDATES`.
+/// `seen_v6` is what STUN saw over IPv6, and `other_v4` the public addresses other than
+/// `public_v4` that a symmetric NAT showed. `local_ips` comes with the preferred ones first.
 fn gather_candidates(
     port: u16,
     dual_stack: bool,
     public_v4: Option<SocketAddr>,
+    other_v4: &[SocketAddr],
+    seen_v6: Option<SocketAddr>,
     mapping: Option<portmap::Mapping>,
     local_ips: &[IpAddr],
 ) -> Vec<SocketAddr> {
@@ -876,7 +1025,10 @@ fn gather_candidates(
         IpAddr::V6(v6) if dual_stack && is_global_v6(*v6) => Some(SocketAddr::new(*ip, port)),
         _ => None,
     });
-    out.extend(v6.take(2));
+    // The address our packets leave from is the one whose firewall hole will exist.
+    out.extend(seen_v6);
+    out.extend(v6.filter(|a| Some(*a) != seen_v6));
+    out.truncate(2);
     out.extend(public_v4);
     if let Some(m) = mapping {
         // NAT-PMP reports only the port: pair it with the address STUN saw.
@@ -887,88 +1039,181 @@ fn gather_candidates(
         };
         out.extend(ip.map(|ip| SocketAddr::new(ip, m.external.port())));
     }
-    let lan = local_ips.iter().filter_map(|ip| match ip {
-        IpAddr::V4(v4) if v4.is_private() || is_cgnat(*v4) => Some(SocketAddr::new(*ip, port)),
-        IpAddr::V6(v6) if dual_stack && is_ula(*v6) => Some(SocketAddr::new(*ip, port)),
-        _ => None,
+    // IPv4 before unique local IPv6: routers that hand those out (Starlink's does) leave a
+    // computer with several, temporary ones included, which would push the IPv4 one out.
+    let lan_v4 = local_ips.iter().filter(|ip| match ip {
+        IpAddr::V4(v4) => v4.is_private() || is_cgnat(*v4),
+        IpAddr::V6(_) => false,
     });
-    out.extend(lan.take(3));
+    let lan_v6 = local_ips.iter().filter(|ip| match ip {
+        IpAddr::V6(v6) => dual_stack && is_ula(*v6),
+        IpAddr::V4(_) => false,
+    });
+    out.extend(lan_v4.chain(lan_v6).take(3).map(|ip| SocketAddr::new(*ip, port)));
+    out.extend(other_v4);
     let mut seen = HashSet::new();
     out.retain(|a| seen.insert(*a));
     out.truncate(rendezvous::MAX_CANDIDATES);
     out
 }
 
+/// This computer's addresses, those its traffic to the internet leaves from first.
 fn local_ips() -> Vec<IpAddr> {
-    if_addrs::get_if_addrs()
+    let mut ips: Vec<IpAddr> = if_addrs::get_if_addrs()
         .unwrap_or_default()
         .into_iter()
         .filter(|i| !i.is_loopback())
         .map(|i| i.ip())
+        .collect();
+    let preferred = preferred_ips();
+    ips.sort_by_key(|ip| !preferred.contains(ip));
+    ips
+}
+
+/// The source addresses the system picks for the internet. Connecting a UDP socket only looks
+/// up the route: nothing is sent.
+fn preferred_ips() -> Vec<IpAddr> {
+    [("0.0.0.0:0", "8.8.8.8:53"), ("[::]:0", "[2001:4860:4860::8888]:53")]
+        .into_iter()
+        .filter_map(|(from, to)| {
+            let socket = std::net::UdpSocket::bind(from).ok()?;
+            socket.connect(to).ok()?;
+            Some(socket.local_addr().ok()?.ip())
+        })
         .collect()
 }
 
+/// `local_ips` in an order that only changes when the addresses do.
+fn network_fingerprint() -> Vec<IpAddr> {
+    let mut ips = local_ips();
+    ips.sort();
+    ips
+}
+
+/// What `refresh` remembers from one round to the next.
+#[derive(Default)]
+struct StunMemory {
+    /// Each server's addresses as last resolved: DNS failing for a moment must not look like a
+    /// network without UDP.
+    servers: HashMap<String, Vec<SocketAddr>>,
+    network: Vec<IpAddr>,
+    other_v4: Vec<SocketAddr>,
+    /// Rounds in a row without an answer.
+    misses: u32,
+}
+
 /// Runs STUN against the configured servers and updates the NAT kind and candidates.
-async fn refresh(inner: &Arc<Inner>) {
-    let mut servers: Vec<SocketAddr> = Vec::new();
-    for name in &inner.config.stun_servers {
-        if let Ok(Ok(addrs)) = tokio::time::timeout(Duration::from_secs(2), tokio::net::lookup_host(name)).await {
-            if let Some(a) = addrs.into_iter().find(SocketAddr::is_ipv4) {
-                if !servers.iter().any(|s| s.ip() == a.ip()) {
-                    servers.push(a);
+async fn refresh(inner: &Arc<Inner>, memory: &mut StunMemory) {
+    let lookups = inner.config.stun_servers.iter().cloned().map(|name| async move {
+        let found = tokio::time::timeout(Duration::from_secs(2), tokio::net::lookup_host(name.as_str())).await;
+        let addrs: Option<Vec<SocketAddr>> = found.ok().and_then(|r| r.ok()).map(|a| a.collect());
+        (name, addrs)
+    });
+    for (name, addrs) in futures_util::future::join_all(lookups).await {
+        if let Some(addrs) = addrs {
+            memory.servers.insert(name, addrs);
+        }
+    }
+    let network = network_fingerprint();
+    let ips = local_ips();
+    let has_v6 = inner.dual_stack && ips.iter().any(|ip| matches!(ip, IpAddr::V6(v6) if is_global_v6(*v6)));
+    let (mut servers, mut servers_v6): (Vec<SocketAddr>, Vec<SocketAddr>) = Default::default();
+    for addrs in inner.config.stun_servers.iter().filter_map(|name| memory.servers.get(name)) {
+        for (list, v4) in [(&mut servers, true), (&mut servers_v6, false)] {
+            if let Some(a) = addrs.iter().find(|a| a.is_ipv4() == v4) {
+                if !list.iter().any(|s| s.ip() == a.ip()) {
+                    list.push(*a);
                 }
             }
         }
     }
+    servers.truncate(3);
+    servers_v6.truncate(if has_v6 { 2 } else { 0 });
     let asks = servers
         .iter()
-        .take(3)
-        .map(|s| async move { inner.stun(*s).await.map(|seen| (s.ip(), seen)) });
-    let answers: Vec<(IpAddr, SocketAddr)> = futures_util::future::join_all(asks)
+        .chain(&servers_v6)
+        .copied()
+        .map(|s| async move { inner.stun(s).await.map(|seen| (s.ip(), seen)) });
+    let (answers, answers_v6): (Vec<_>, Vec<_>) = futures_util::future::join_all(asks)
         .await
         .into_iter()
         .flatten()
-        .filter(|(_, seen)| seen.is_ipv4())
-        .collect();
+        .partition(|(_, seen)| seen.is_ipv4());
 
-    let ips = local_ips();
-    let nat = classify(&answers, &ips, !inner.config.stun_servers.is_empty());
-    let public_v4 = answers.first().map(|(_, seen)| *seen);
     let before = inner.status.borrow().clone();
+    let same_network = memory.network == network;
+    memory.network = network;
+    memory.misses = if answers.is_empty() && !servers.is_empty() {
+        memory.misses.saturating_add(1)
+    } else {
+        0
+    };
+    // A symmetric NAT shows each server something else: stay with the address already published.
+    let seen_v4 = answers
+        .iter()
+        .map(|(_, seen)| *seen)
+        .find(|seen| Some(*seen) == before.public_v4)
+        .or(answers.first().map(|(_, seen)| *seen));
+    let (nat, public_v4) = settle(
+        (before.nat, before.public_v4),
+        (classify(&answers, &ips, !servers.is_empty()), seen_v4),
+        same_network,
+        memory.misses,
+    );
+    if !answers.is_empty() || public_v4.is_none() {
+        memory.other_v4 = answers.iter().map(|(_, seen)| *seen).collect();
+        memory
+            .other_v4
+            .retain(|a| nat == NatKind::Symmetric && Some(a.ip()) != public_v4.map(|p| p.ip()));
+    }
+    let seen_v6 = answers_v6.first().map(|(_, seen)| *seen);
     inner.status.send_modify(|s| {
         s.nat = nat;
         s.public_v4 = public_v4;
-        s.ipv6 = inner.dual_stack && ips.iter().any(|ip| matches!(ip, IpAddr::V6(v6) if is_global_v6(*v6)));
-        s.candidates = gather_candidates(inner.port, inner.dual_stack, public_v4, s.mapping, &ips);
+        // An address alone does not mean IPv6 works; without a server to ask, it has to do.
+        s.ipv6 = seen_v6.is_some() || (has_v6 && servers_v6.is_empty());
+        s.candidates = gather_candidates(inner.port, inner.dual_stack, public_v4, &memory.other_v4, seen_v6, s.mapping, &ips);
         s.refreshed = true;
     });
     let after = inner.status.borrow().clone();
     if !before.refreshed || before.nat != after.nat || before.public_v4 != after.public_v4 || before.candidates != after.candidates {
         netlog!(
             inner,
-            "stun servers={servers:?} answers={answers:?} nat={:?} candidates={:?} mapping={:?}",
+            "stun servers={servers:?} answers={answers:?} v6={answers_v6:?} nat={:?} candidates={:?} mapping={:?}",
             after.nat,
             after.candidates,
             after.mapping
         );
+    }
+    if !same_network && before.refreshed {
+        inner.network_changed.notify_one();
+    }
+}
+
+/// Returns once this computer's addresses are not `known` any more (another Wi-Fi, a VPN).
+async fn network_change(known: &[IpAddr]) {
+    loop {
+        tokio::time::sleep(NETWORK_POLL).await;
+        if network_fingerprint() != known {
+            return;
+        }
     }
 }
 
 /// Keeps addresses fresh and, as a host, the DHT record current.
 async fn maintain(inner: Arc<Inner>) {
     let mut published: Option<(Instant, Record)> = None;
+    let mut memory = StunMemory::default();
     loop {
-        refresh(&inner).await;
+        refresh(&inner, &mut memory).await;
+        let mut retry = (1..MAX_STUN_MISSES).contains(&memory.misses);
         if inner.config.host {
             if let Some(rv) = &inner.rendezvous {
                 let status = inner.status.borrow().clone();
                 let record = Record::new(&inner.identity, status.nat, status.public_v4.map(|a| a.ip()), status.candidates);
-                let changed = published.as_ref().is_none_or(|(at, last)| {
-                    at.elapsed() > REPUBLISH_EVERY
-                        || last.candidates != record.candidates
-                        || last.nat != record.nat
-                        || last.public_ip != record.public_ip
-                });
+                let changed = published
+                    .as_ref()
+                    .is_none_or(|(at, last)| at.elapsed() > REPUBLISH_EVERY || !last.same_addresses(&record));
                 if changed {
                     if let Ok(value) = record.encode(&inner.identity) {
                         let t = Instant::now();
@@ -984,13 +1229,15 @@ async fn maintain(inner: Arc<Inner>) {
                         if ok {
                             published = Some((Instant::now(), record));
                         }
+                        retry |= !ok;
                     }
                 }
             }
         }
         tokio::select! {
-            _ = tokio::time::sleep(REFRESH_EVERY) => {}
+            _ = tokio::time::sleep(if retry { RETRY_EVERY } else { REFRESH_EVERY }) => {}
             _ = inner.refresh_now.notified() => {}
+            _ = network_change(&memory.network) => {}
         }
     }
 }
@@ -1023,39 +1270,45 @@ async fn keep_port_mapped(inner: Arc<Inner>) {
         } else {
             Duration::from_secs(10 * 60)
         };
-        tokio::time::sleep(wait).await;
+        // Another network means another router.
+        tokio::select! {
+            _ = tokio::time::sleep(wait) => {}
+            _ = inner.network_changed.notified() => {}
+        }
     }
 }
 
-/// Host: reads the knock record every few seconds and punches towards each new controller.
+/// Host: reads the knock record all the time and punches towards each new controller, as soon as
+/// one DHT node returns its knock rather than when the whole lookup ends.
 async fn watch_knocks(inner: Arc<Inner>) {
     let Some(rv) = inner.rendezvous.clone() else { return };
     let mut seen: HashSet<String> = HashSet::new();
     let mut punches = JoinSet::new();
     loop {
         let t = Instant::now();
-        if let Some(knock) = rv.find_knock(&inner.identity.id).await {
-            let age = rendezvous::now_secs().abs_diff(knock.time);
-            let nonce = knock.nonce.as_deref().and_then(parse_hex_nonce);
-            if let (Some(nonce), Some(text)) = (nonce, knock.nonce.clone()) {
-                if seen.insert(text) {
-                    let fresh = Duration::from_secs(age) < rendezvous::KNOCK_MAX_AGE;
-                    netlog!(
-                        inner,
-                        "knock nonce={} read (lookup {:.1}s, written {age}s ago{}): nat={:?} public_ip={:?} candidates={:?}",
-                        netlog::short(&nonce),
-                        t.elapsed().as_secs_f32(),
-                        if fresh { "" } else { ", too old: ignored" },
-                        knock.nat,
-                        knock.public_ip,
-                        knock.candidates
-                    );
-                    if fresh {
-                        inner.punch_towards(&knock, nonce, &mut punches, None);
-                    }
-                }
+        rv.knocks(&inner.identity.id, |knock| {
+            let Some(text) = knock.nonce.clone() else { return };
+            let Some(nonce) = parse_hex_nonce(&text) else { return };
+            if !seen.insert(text) {
+                return;
             }
-        }
+            let age = rendezvous::now_secs().abs_diff(knock.time);
+            let fresh = Duration::from_secs(age) < rendezvous::KNOCK_MAX_AGE;
+            netlog!(
+                inner,
+                "knock nonce={} read (lookup {:.1}s, written {age}s ago{}): nat={:?} public_ip={:?} candidates={:?}",
+                netlog::short(&nonce),
+                t.elapsed().as_secs_f32(),
+                if fresh { "" } else { ", too old: ignored" },
+                knock.nat,
+                knock.public_ip,
+                knock.candidates
+            );
+            if fresh {
+                inner.punch_towards(&knock, nonce, punch::PUNCH_TIME, &mut punches, None);
+            }
+        })
+        .await;
         while punches.try_join_next().is_some() {}
         tokio::time::sleep(KNOCK_POLL).await;
     }
@@ -1099,7 +1352,7 @@ mod tests {
             protocol: portmap::Protocol::Upnp,
             external: sa("100.70.1.2:47800"),
         };
-        let c = gather_candidates(47800, true, Some(sa("189.40.3.7:61000")), Some(mapping), &ips);
+        let c = gather_candidates(47800, true, Some(sa("189.40.3.7:61000")), &[], None, Some(mapping), &ips);
         assert_eq!(
             c,
             vec![
@@ -1115,9 +1368,67 @@ mod tests {
             protocol: portmap::Protocol::NatPmp,
             external: sa("0.0.0.0:47800"),
         };
-        let c = gather_candidates(47800, false, Some(sa("189.40.3.7:61000")), Some(natpmp), &ips);
+        let c = gather_candidates(47800, false, Some(sa("189.40.3.7:61000")), &[], None, Some(natpmp), &ips);
         assert_eq!(c[..2], [sa("189.40.3.7:61000"), sa("189.40.3.7:47800")]);
         assert!(!c.iter().any(|a| a.is_ipv6()), "no IPv6 candidates without a dual-stack socket");
+    }
+
+    #[test]
+    fn starlink_candidates_keep_the_local_ipv4() {
+        // A computer on a Starlink router: stable and temporary addresses in both IPv6 ranges.
+        let ips = [
+            ip("2803:9810::1"),
+            ip("2803:9810::2"),
+            ip("2803:9810::3"),
+            ip("fd00:3265:925d:10::1"),
+            ip("fd00:3265:925d:10::2"),
+            ip("fd00:3265:925d:10::3"),
+            ip("192.168.1.49"),
+        ];
+        let seen_v6 = Some(sa("[2803:9810::3]:47800"));
+        let c = gather_candidates(47800, true, Some(sa("179.238.115.127:13920")), &[], seen_v6, None, &ips);
+        assert_eq!(
+            c,
+            vec![
+                sa("[2803:9810::3]:47800"),
+                sa("[2803:9810::1]:47800"),
+                sa("179.238.115.127:13920"),
+                sa("192.168.1.49:47800"),
+                sa("[fd00:3265:925d:10::1]:47800"),
+                sa("[fd00:3265:925d:10::2]:47800"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_short_outage_does_not_change_the_nat() {
+        let public = Some(sa("179.238.115.127:13920"));
+        let easy = (NatKind::Easy, public);
+        let nothing = (NatKind::Blocked, None);
+        assert_eq!(settle(easy, nothing, true, 1), easy);
+        assert_eq!(settle(easy, nothing, true, MAX_STUN_MISSES), nothing);
+        assert_eq!(settle(easy, nothing, false, 1), nothing, "another network: nothing carries over");
+        // One server answered: a new address is news, the NAT's kind is not.
+        let moved = Some(sa("179.238.115.200:4000"));
+        assert_eq!(settle(easy, (NatKind::Unknown, moved), true, 0), (NatKind::Easy, moved));
+        let symmetric = (NatKind::Symmetric, public);
+        assert_eq!(settle(easy, symmetric, true, 0), symmetric);
+        assert_eq!(settle((NatKind::Unknown, None), nothing, true, 1), nothing);
+    }
+
+    #[test]
+    fn spraying_covers_every_public_address_seen() {
+        let candidates = vec![
+            sa("[2606:4700:110::1]:47800"),
+            sa("104.28.196.208:25772"),
+            sa("192.168.0.5:47800"),
+            sa("104.28.228.207:65481"),
+        ];
+        let record = Record::new(&Identity::generate(), NatKind::Symmetric, Some(ip("104.28.196.208")), candidates);
+        assert_eq!(
+            spray_targets(&record),
+            vec![(ip("104.28.196.208"), Some(25772)), (ip("104.28.228.207"), Some(65481))]
+        );
     }
 
     #[test]

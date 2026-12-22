@@ -66,9 +66,14 @@ pub fn spray_port(seen_port: Option<u16>, rng: &mut impl rand::Rng) -> u16 {
     }
 }
 
-/// Easy side of the birthday paradox: probes to random ports of `ip` from the main socket, so
-/// our NAT lets in whichever of the hard side's ports we hit.
-pub async fn spray(socket: Arc<MuxSocket>, ip: IpAddr, seen_port: Option<u16>, nonce: Nonce, rate: u32, time: Duration) {
+/// Easy side of the birthday paradox: probes to random ports of the hard side's public addresses
+/// from the main socket, so our NAT lets in whichever of its ports we hit. Some carriers and VPNs
+/// leave through several addresses, one per destination, so each address seen gets its share;
+/// with each comes the port it was seen with.
+pub async fn spray(socket: Arc<MuxSocket>, targets: Vec<(IpAddr, Option<u16>)>, nonce: Nonce, rate: u32, time: Duration) {
+    if targets.is_empty() {
+        return;
+    }
     let packet = wire::encode(wire::PROBE, &nonce);
     let deadline = tokio::time::Instant::now() + time;
     // Ten probes per tick keeps the timer cheap at hundreds per second.
@@ -76,7 +81,8 @@ pub async fn spray(socket: Arc<MuxSocket>, ip: IpAddr, seen_port: Option<u16>, n
     let mut rng = rand::rngs::StdRng::from_os_rng();
     while tokio::time::Instant::now() < deadline {
         tick.tick().await;
-        for _ in 0..10 {
+        for i in 0..10 {
+            let (ip, seen_port) = targets[i % targets.len()];
             let port = spray_port(seen_port, &mut rng);
             let _ = socket.send_raw(SocketAddr::new(ip, port), &packet).await;
         }
@@ -87,6 +93,8 @@ pub async fn spray(socket: Arc<MuxSocket>, ip: IpAddr, seen_port: Option<u16>, n
 /// port on our symmetric NAT towards it) and listening. The first socket that hears a probe
 /// or ack with our nonce answers it and is returned; the others close.
 pub async fn hard_side(target: SocketAddr, nonce: Nonce, count: usize, time: Duration) -> Option<Opened> {
+    #[cfg(target_os = "macos")]
+    allow_many_sockets();
     let (found_tx, mut found_rx) = mpsc::unbounded_channel::<(UdpSocket, SocketAddr)>();
     let mut set = JoinSet::new();
     for _ in 0..count {
@@ -122,6 +130,35 @@ pub async fn hard_side(target: SocketAddr, nonce: Nonce, count: usize, time: Dur
         from,
         socket: socket.into_std().ok(),
     })
+}
+
+/// macOS gives apps opened from Finder 256 file descriptors, which `HARD_SOCKETS` alone would use
+/// up: fewer sockets would open, and nothing else in the app could open a file meanwhile.
+#[cfg(target_os = "macos")]
+fn allow_many_sockets() {
+    #[repr(C)]
+    struct RLimit {
+        current: u64,
+        max: u64,
+    }
+    extern "C" {
+        fn getrlimit(resource: i32, limit: *mut RLimit) -> i32;
+        fn setrlimit(resource: i32, limit: *const RLimit) -> i32;
+    }
+    const RLIMIT_NOFILE: i32 = 8;
+    /// The most macOS accepts for a process by default (`OPEN_MAX`).
+    const WANTED: u64 = 10_240;
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let mut limit = RLimit { current: 0, max: 0 };
+        // Best effort: if it fails, `hard_side` works with the sockets it gets.
+        unsafe {
+            if getrlimit(RLIMIT_NOFILE, &mut limit) == 0 && limit.current < WANTED {
+                limit.current = WANTED.min(limit.max);
+                setrlimit(RLIMIT_NOFILE, &limit);
+            }
+        }
+    });
 }
 
 #[cfg(test)]
@@ -160,8 +197,7 @@ mod tests {
         // Faster than in real use: loopback drops nothing, and the test should be quick.
         let sprayer = tokio::spawn(spray(
             mux.clone(),
-            Ipv4Addr::LOCALHOST.into(),
-            None,
+            vec![(Ipv4Addr::LOCALHOST.into(), None)],
             nonce,
             20_000,
             Duration::from_secs(60),

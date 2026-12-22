@@ -15,10 +15,23 @@ use crate::identity;
 const DISCOVER: &str = "RCD-DISCOVER ";
 const HERE: &str = "RCD-HERE ";
 
+/// Binds the discovery port so that several copies of the app on one computer can all listen:
+/// each gets the broadcasts, and only the one with the ID asked for answers.
+fn bind_shared(port: u16) -> Result<UdpSocket> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    socket.set_reuse_address(true)?;
+    #[cfg(unix)]
+    socket.set_reuse_port(true)?;
+    socket.set_nonblocking(true)?;
+    socket.bind(&SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)).into())?;
+    Ok(UdpSocket::from_std(socket.into())?)
+}
+
 /// Answers discovery for `id` until the task is dropped. `discovery_port` is normally
 /// `DISCOVERY_PORT`; tests use another one.
 pub async fn respond(id: String, key: [u8; 32], session_port: u16, discovery_port: u16) -> Result<()> {
-    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, discovery_port)).await?;
+    let socket = bind_shared(discovery_port)?;
     let answer = format!(
         "{HERE}{id} {session_port} {}",
         base64::engine::general_purpose::STANDARD.encode(key)
@@ -27,6 +40,7 @@ pub async fn respond(id: String, key: [u8; 32], session_port: u16, discovery_por
     loop {
         // A broadcast that bounced back as "unreachable" errors on some systems; keep serving.
         let Ok((n, from)) = socket.recv_from(&mut buf).await else {
+            tokio::time::sleep(Duration::from_millis(10)).await;
             continue;
         };
         let Ok(text) = std::str::from_utf8(&buf[..n]) else { continue };
@@ -84,7 +98,13 @@ pub async fn discover(id: &str, discovery_port: u16, timeout: Duration) -> Resul
             }
         }
         let round = tokio::time::Instant::now() + Duration::from_millis(400);
-        while let Ok(Ok((n, from))) = tokio::time::timeout_at(round.min(deadline), socket.recv_from(&mut buf)).await {
+        while let Ok(received) = tokio::time::timeout_at(round.min(deadline), socket.recv_from(&mut buf)).await {
+            // Windows reports an earlier send nobody listened to as an error here: keep listening
+            // for the rest of the round instead of flooding the network with new ones.
+            let Ok((n, from)) = received else {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                continue;
+            };
             let Ok(text) = std::str::from_utf8(&buf[..n]) else { continue };
             if let Some((port, key)) = parse_here(text, id) {
                 return Ok(Some((SocketAddr::new(from.ip(), port), key)));

@@ -118,6 +118,30 @@ fn open_url(url: &str) -> std::io::Result<()> {
     command.arg(url).spawn().map(|_| ())
 }
 
+/// Whether Windows Firewall's `rules`, as the registry keeps them
+/// (`v2.31|Action=Allow|Active=TRUE|Dir=In|Protocol=17|App=C:\...|Name=...|`), let UDP in to
+/// `exe`: some rule allows it and none blocks it.
+#[cfg(any(windows, test))]
+fn firewall_allows(rules: &str, exe: &str) -> bool {
+    // `reg` prints accents in the console's code page: compare everything else.
+    let plain = |s: &str| -> String { s.chars().map(|c| if c.is_ascii() { c.to_ascii_lowercase() } else { '?' }).collect() };
+    let exe = plain(exe);
+    let (mut allowed, mut blocked) = (false, false);
+    for rule in rules.lines() {
+        let field = |name: &str| rule.split('|').find_map(|f| f.strip_prefix(name));
+        let ours = field("App=").is_some_and(|app| plain(app) == exe);
+        let udp = field("Protocol=").is_none_or(|p| p == "17");
+        if ours && udp && field("Dir=") == Some("In") && field("Active=") == Some("TRUE") {
+            match field("Action=") {
+                Some("Allow") => allowed = true,
+                Some("Block") => blocked = true,
+                _ => {}
+            }
+        }
+    }
+    allowed && !blocked
+}
+
 #[cfg(target_os = "macos")]
 mod macos {
     use super::*;
@@ -268,41 +292,46 @@ mod windows {
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const RULE_NAME: &str = "RemoteClaudeDesk";
+    const FIREWALL_RULES: &str = r"HKLM\SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\FirewallRules";
 
     pub fn check() -> Vec<Issue> {
-        match has_inbound_rule() {
+        match inbound_allowed() {
             Some(false) => vec![Issue {
                 title: "O firewall do Windows pode bloquear conexões".into(),
-                detail: "Sem uma regra de entrada, computadores na mesma rede não encontram este. É preciso \
+                detail: "Falta uma regra que permita a entrada, ou existe uma que bloqueia (o Windows cria uma quando o \
+                         aviso dele é cancelado). Assim, computadores na mesma rede não encontram este. É preciso \
                          confirmar como administrador."
                     .into(),
                 action: Some(Action::AllowFirewall),
             }],
-            // Unknown (netsh missing or failed): do not nag.
+            // Unknown (the rules cannot be read): do not nag.
             _ => Vec::new(),
         }
     }
 
-    /// Whether some inbound rule names this executable. The rule Windows creates when the user
-    /// answers its own prompt counts too; the output is localized, the path is not.
-    fn has_inbound_rule() -> Option<bool> {
-        let exe = std::env::current_exe().ok()?.to_string_lossy().to_lowercase();
-        let out = Command::new("netsh")
-            .args(["advfirewall", "firewall", "show", "rule", "name=all", "dir=in", "verbose"])
+    /// Reads the rules from the registry: unlike `netsh`, its text is the same in every language.
+    fn inbound_allowed() -> Option<bool> {
+        let exe = std::env::current_exe().ok()?;
+        let out = Command::new("reg")
+            .args(["query", FIREWALL_RULES])
             .creation_flags(CREATE_NO_WINDOW)
             .output()
             .ok()?;
         out.status
             .success()
-            .then(|| String::from_utf8_lossy(&out.stdout).to_lowercase().contains(&exe))
+            .then(|| super::firewall_allows(&String::from_utf8_lossy(&out.stdout), &exe.to_string_lossy()))
     }
 
-    /// Adds the rule through an elevated `netsh`, which shows the UAC prompt.
+    /// Replaces this program's inbound rules with one that allows it, through an elevated
+    /// prompt (UAC). The old ones have to go: a rule that blocks wins over one that allows.
     pub fn allow_firewall() -> std::io::Result<()> {
         let exe = std::env::current_exe()?.to_string_lossy().replace('\'', "''");
-        let args =
-            format!("advfirewall firewall add rule name=\"{RULE_NAME}\" dir=in action=allow program=\"{exe}\" enable=yes profile=any");
-        let script = format!("Start-Process netsh -Verb RunAs -WindowStyle Hidden -Wait -ArgumentList '{args}'");
+        let delete = format!("netsh advfirewall firewall delete rule name=all dir=in program=\"{exe}\"");
+        let add = format!(
+            "netsh advfirewall firewall add rule name=\"{RULE_NAME}\" dir=in action=allow program=\"{exe}\" enable=yes profile=any"
+        );
+        // `cmd /c` drops the outermost quotes and runs the rest as typed.
+        let script = format!("Start-Process cmd -Verb RunAs -WindowStyle Hidden -Wait -ArgumentList '/c \"{delete} & {add}\"'");
         let status = Command::new("powershell")
             .args(["-NoProfile", "-NonInteractive", "-Command", &script])
             .creation_flags(CREATE_NO_WINDOW)
@@ -312,5 +341,32 @@ mod windows {
         } else {
             Err(std::io::Error::other("o pedido de administrador foi recusado"))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::firewall_allows;
+
+    #[test]
+    fn firewall_rules_from_the_registry() {
+        let exe = r"C:\Apps\RemoteClaudeDesk.exe";
+        let rule = |action: &str, protocol: &str, app: &str| {
+            format!("    {{1}}    REG_SZ    v2.31|Action={action}|Active=TRUE|Dir=In|{protocol}App={app}|Name=RemoteClaudeDesk|\r\n")
+        };
+        let allow = rule("Allow", "Protocol=17|", r"c:\apps\remoteclaudedesk.exe");
+        assert!(firewall_allows(&allow, exe));
+        assert!(firewall_allows(&rule("Allow", "", exe), exe), "no protocol means any");
+        assert!(!firewall_allows(&rule("Allow", "Protocol=6|", exe), exe), "TCP only");
+        assert!(!firewall_allows(&rule("Allow", "Protocol=17|", r"C:\other.exe"), exe));
+        assert!(!firewall_allows("", exe));
+        // What Windows leaves behind when its prompt is cancelled.
+        let block = rule("Block", "Protocol=17|", exe);
+        assert!(!firewall_allows(&block, exe));
+        assert!(!firewall_allows(&format!("{allow}{block}"), exe), "blocking wins");
+        assert!(firewall_allows(
+            &allow.replace("apps", "jo\u{fffd}o"),
+            r"C:\João\RemoteClaudeDesk.exe"
+        ));
     }
 }

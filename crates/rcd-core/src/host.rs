@@ -192,11 +192,26 @@ async fn run(
     // The connection being approved or in session, and where its commands go.
     let mut current: Option<(AbortOnDrop, mpsc::UnboundedSender<HostCommand>)> = None;
     let busy = Arc::new(Mutex::new(false));
+    // A controller tries several paths at once and says hello on one, so a connection only counts
+    // (and makes the host busy) once its stream opens; the others go away quietly.
+    let (ready_tx, mut ready) = mpsc::unbounded_channel::<Peer>();
+    let mut handshakes = tokio::task::JoinSet::new();
 
     loop {
         tokio::select! {
             next = incoming.recv() => {
                 let Some(next) = next else { return Ok(()) };
+                let (node, ready_tx) = (node.clone(), ready_tx.clone());
+                handshakes.spawn(async move {
+                    let from = next.remote_address();
+                    match Peer::accept(next).await {
+                        Ok(peer) => drop(ready_tx.send(peer)),
+                        Err(e) => node.log(format_args!("incoming connection from {from} not used: {e:#}")),
+                    }
+                });
+                while handshakes.try_join_next().is_some() {}
+            }
+            Some(next) = ready.recv() => {
                 let mut is_busy = busy.lock().unwrap();
                 if *is_busy {
                     drop(is_busy);
@@ -209,12 +224,8 @@ async fn run(
                 let (config, events, ids, busy, id) =
                     (config.clone(), events.clone(), activity_ids.clone(), busy.clone(), id.clone());
                 let task = tokio::spawn(async move {
-                    let peer = next.remote_address();
-                    let result = match Peer::accept(next).await {
-                        Ok(p) => handle_connection(p, &id, host_key, &config, &events, end_rx, ids).await,
-                        Err(e) => Err(e),
-                    };
-                    if let Err(e) = result {
+                    let peer = next.conn.remote_address();
+                    if let Err(e) = handle_connection(next, &id, host_key, &config, &events, end_rx, ids).await {
                         let _ = events.send(HostEvent::Error(format!("{peer}: {e:#}")));
                     }
                     *busy.lock().unwrap() = false;
@@ -233,8 +244,7 @@ async fn run(
     }
 }
 
-async fn refuse(incoming: quinn::Incoming, reason: String) {
-    let Ok(mut peer) = Peer::accept(incoming).await else { return };
+async fn refuse(mut peer: Peer, reason: String) {
     let _ = tokio::time::timeout(HELLO_TIMEOUT, async {
         let _ = read_frame(&mut peer.recv).await;
         let _ = write_frame(&mut peer.send, &Message::Rejected { reason }).await;

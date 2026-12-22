@@ -132,7 +132,9 @@ flowchart TB
    - porta aberta no roteador (UPnP, PCP, NAT-PMP);
    - se um dos NATs for simétrico, o "paradoxo do aniversário".
 
-   Fica o primeiro caminho que responder.
+   Os caminhos que respondem nos dois sentidos disputam a conexão, e fica o primeiro que a completa;
+   um caminho que trava não segura os outros. Os endereços da última sessão são tentados na hora
+   (`known_addresses.json`), então reconectar não espera a busca, nem em outra sub-rede.
 3. **O host decide.** Ele vê **Aceitar / Recusar** com o nome de quem pede, o tipo de caminho e um
    **código de verificação**, que aparece igual na tela do controlador. Nada roda antes do aceite.
 4. **O Claude trabalha.** Ele roda no controlador, e cada ferramenta que chama (`read`, `write`,
@@ -298,6 +300,11 @@ com as chaves dos dois aparelhos). A DHT e os servidores STUN só veem uns pouco
 O custo disso: quando os **dois** lados estão atrás de NAT simétrico, ou numa rede que bloqueia UDP,
 não existe caminho direto, e o app diz isso em vez de conectar. O indicador na barra de status mostra
 o tipo de rede deste computador.
+
+**Starlink:** funciona por IPv6 direto ou por *hole punching* (o CGNAT dela costuma ser "NAT fácil").
+Quedas de poucos segundos na troca de satélite não mudam o que o app publica nem derrubam a sessão,
+que aguenta até 45 s sem resposta. Se o endereço público do **host** mudar no meio da sessão, é preciso
+conectar de novo.
 
 **Contra falsificação:** o controlador só aceita a chave que corresponde ao ID digitado e lembra a
 chave de cada host já acessado (`known_hosts.json`); uma chave diferente para o mesmo ID é recusada.

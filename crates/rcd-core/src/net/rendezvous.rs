@@ -35,6 +35,9 @@ pub const MAX_CANDIDATES: usize = 8;
 /// A knock older than this is ignored, generous enough for clocks that are a bit off.
 pub const KNOCK_MAX_AGE: Duration = Duration::from_secs(600);
 
+/// How long after the first valid host record `find_host` waits for a newer one.
+const SETTLE_TIME: Duration = Duration::from_millis(600);
+
 /// The publicly derivable DHT key for an ID.
 pub fn rendezvous_key(id: &str) -> SigningKey {
     let seed: [u8; 32] = Sha256::new().chain_update(b"rcd-rendezvous-v1").chain_update(id).finalize().into();
@@ -79,6 +82,11 @@ impl Record {
 
     pub fn public_key(&self) -> Option<[u8; 32]> {
         base64::engine::general_purpose::STANDARD.decode(&self.key).ok()?.try_into().ok()
+    }
+
+    /// Whether `other` leads to the same places, whenever each was written.
+    pub fn same_addresses(&self, other: &Self) -> bool {
+        self.nat == other.nat && self.public_ip == other.public_ip && self.candidates == other.candidates
     }
 
     /// Signed by `identity`, ready to store.
@@ -164,29 +172,84 @@ impl Rendezvous {
         Ok(())
     }
 
-    /// The newest valid record among everything the DHT returns: a forged item with a higher
-    /// sequence number does not hide a genuine one.
-    pub async fn lookup(&self, id: &str, salt: &[u8], valid: impl Fn(&[u8]) -> Option<Record>) -> Option<Record> {
+    /// Hands `each` every item the DHT returns, as it arrives, with its sequence number.
+    async fn scan(&self, id: &str, salt: &[u8], mut each: impl FnMut(i64, &[u8])) {
         let key = rendezvous_key(id).verifying_key().to_bytes();
         let mut items = self.dht.get_mutable(&key, Some(salt), None);
-        let mut best: Option<(i64, Record)> = None;
         while let Some(item) = items.next().await {
-            if best.as_ref().is_some_and(|(seq, _)| *seq >= item.seq()) {
-                continue;
-            }
-            if let Some(record) = valid(item.value()) {
-                best = Some((item.seq(), record));
+            each(item.seq(), item.value());
+        }
+    }
+
+    /// Finds the host's record without waiting for the whole lookup, which takes seconds longer
+    /// than its first answers: `found` gets the newest record seen `SETTLE_TIME` after the first
+    /// one, and again only if a newer one with other addresses turns up. A forged item with a
+    /// higher sequence number does not hide a genuine one. Returns whether there was any.
+    pub async fn find_host(&self, id: &str, mut found: impl FnMut(Record)) -> bool {
+        let key = rendezvous_key(id).verifying_key().to_bytes();
+        let mut items = self.dht.get_mutable(&key, Some(HOST_SALT), None);
+        let mut best: Option<(i64, Record)> = None;
+        let mut settled = None;
+        let mut reported = false;
+        loop {
+            let next = match settled {
+                Some(at) if !reported => tokio::time::timeout_at(at, items.next()).await,
+                _ => Ok(items.next().await),
+            };
+            match next {
+                Ok(Some(item)) => {
+                    if best.as_ref().is_some_and(|(seq, _)| *seq >= item.seq()) {
+                        continue;
+                    }
+                    let Some(record) = Record::decode_host(item.value(), id) else {
+                        continue;
+                    };
+                    let moved = best.as_ref().is_none_or(|(_, b)| !b.same_addresses(&record));
+                    if reported && moved {
+                        found(record.clone());
+                    }
+                    best = Some((item.seq(), record));
+                    settled.get_or_insert_with(|| tokio::time::Instant::now() + SETTLE_TIME);
+                }
+                Ok(None) => {
+                    let any = best.is_some();
+                    if let (Some((_, record)), false) = (best, reported) {
+                        found(record);
+                    }
+                    return any;
+                }
+                Err(_) => {
+                    reported = true;
+                    if let Some((_, record)) = &best {
+                        found(record.clone());
+                    }
+                }
             }
         }
-        best.map(|(_, r)| r)
     }
 
-    pub async fn find_host(&self, id: &str) -> Option<Record> {
-        self.lookup(id, HOST_SALT, |bytes| Record::decode_host(bytes, id)).await
+    /// Every valid knock on the DHT for `id`, as it arrives, old ones included.
+    pub async fn knocks(&self, id: &str, mut each: impl FnMut(Record)) {
+        self.scan(id, KNOCK_SALT, |_, bytes| {
+            if let Some(record) = Record::decode(bytes) {
+                each(record);
+            }
+        })
+        .await;
     }
 
+    /// The newest valid knock for `id`.
     pub async fn find_knock(&self, id: &str) -> Option<Record> {
-        self.lookup(id, KNOCK_SALT, Record::decode).await
+        let mut best: Option<(i64, Record)> = None;
+        self.scan(id, KNOCK_SALT, |seq, bytes| {
+            if best.as_ref().is_none_or(|(newest, _)| seq > *newest) {
+                if let Some(record) = Record::decode(bytes) {
+                    best = Some((seq, record));
+                }
+            }
+        })
+        .await;
+        best.map(|(_, r)| r)
     }
 }
 

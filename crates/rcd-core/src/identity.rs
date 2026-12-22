@@ -120,6 +120,13 @@ fn write_private(path: &std::path::Path, contents: &[u8]) -> std::io::Result<()>
     options.open(path)?.write_all(contents)
 }
 
+/// Held while reading or changing the files below, which every connection does.
+static HOST_FILES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn lock_host_files() -> std::sync::MutexGuard<'static, ()> {
+    HOST_FILES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Host keys this controller has already had an accepted session with, by ID. Since the ID
 /// is derived from the key, a different key for a known ID means someone ground a colliding
 /// key: the connection is refused instead of trusted.
@@ -143,6 +150,7 @@ pub mod known_hosts {
 
     /// `Ok(())` when the key is new for this ID or matches the pinned one.
     pub fn check(id: &str, key: &[u8; 32]) -> Result<(), String> {
+        let _lock = super::lock_host_files();
         match load().get(id) {
             Some(pinned) if *pinned != base64::engine::general_purpose::STANDARD.encode(key) => Err(format!(
                 "A chave do computador {} não é a mesma da última sessão. Isso indica alguém se passando por ele; \
@@ -153,7 +161,15 @@ pub mod known_hosts {
         }
     }
 
+    /// The key of the last accepted session with this ID.
+    pub fn pinned(id: &str) -> Option<[u8; 32]> {
+        let _lock = super::lock_host_files();
+        let key = load().remove(id)?;
+        base64::engine::general_purpose::STANDARD.decode(key).ok()?.try_into().ok()
+    }
+
     pub fn remember(id: &str, key: &[u8; 32]) {
+        let _lock = super::lock_host_files();
         let mut all = load();
         all.insert(id.to_string(), base64::engine::general_purpose::STANDARD.encode(key));
         if let (Ok(path), Ok(text)) = (path(), serde_json::to_string_pretty(&all)) {
@@ -161,6 +177,56 @@ pub mod known_hosts {
                 let _ = std::fs::create_dir_all(dir);
             }
             let _ = std::fs::write(path, text);
+        }
+    }
+}
+
+/// Where each host was in the last session, best address first. Tried at once on the next
+/// connection, before any search answers; the host still has to prove its pinned key.
+pub mod known_addresses {
+    use std::collections::BTreeMap;
+    use std::net::SocketAddr;
+
+    use anyhow::Result;
+
+    fn path() -> Result<std::path::PathBuf> {
+        Ok(super::config_dir()?.join("known_addresses.json"))
+    }
+
+    fn load_all() -> BTreeMap<String, Vec<SocketAddr>> {
+        path()
+            .ok()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default()
+    }
+
+    fn save(all: &BTreeMap<String, Vec<SocketAddr>>) {
+        if let (Ok(path), Ok(text)) = (path(), serde_json::to_string_pretty(all)) {
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let _ = std::fs::write(path, text);
+        }
+    }
+
+    pub fn load(id: &str) -> Vec<SocketAddr> {
+        let _lock = super::lock_host_files();
+        load_all().remove(id).unwrap_or_default()
+    }
+
+    pub fn remember(id: &str, addresses: &[SocketAddr]) {
+        let _lock = super::lock_host_files();
+        let mut all = load_all();
+        all.insert(id.to_string(), addresses.to_vec());
+        save(&all);
+    }
+
+    pub fn forget(id: &str) {
+        let _lock = super::lock_host_files();
+        let mut all = load_all();
+        if all.remove(id).is_some() {
+            save(&all);
         }
     }
 }
@@ -233,6 +299,7 @@ pub mod recent_hosts {
 
     pub fn remove(id: &str) {
         let id = super::normalize_id(id);
+        super::known_addresses::forget(&id);
         let mut list = load();
         let before = list.len();
         list.retain(|h| h.id != id);

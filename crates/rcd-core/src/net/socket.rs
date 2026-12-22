@@ -164,9 +164,12 @@ impl AsyncUdpSocket for MuxSocket {
             }
             let m = &meta[0];
             let data = &bufs[0][..m.len];
-            // `stride < len` means several coalesced datagrams (GRO): only QUIC is sent that way.
-            if m.stride >= m.len && wire::is_side_channel(data) {
-                let _ = self.side.send((data.to_vec(), canonical(m.addr)));
+            // `stride < len` means the system joined several datagrams of one size from one sender
+            // (Windows does it to a probe and an ack that arrive together).
+            if wire::is_side_channel(data) {
+                for datagram in data.chunks(m.stride.max(1)) {
+                    let _ = self.side.send((datagram.to_vec(), canonical(m.addr)));
+                }
                 continue;
             }
             return Poll::Ready(Ok(1));
