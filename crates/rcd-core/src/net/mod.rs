@@ -480,14 +480,14 @@ impl Node {
         }
         if let Some(rv) = inner.rendezvous.clone() {
             sources += 1;
-            let (id, tx) = (id.to_string(), found_tx.clone());
+            let (wanted, tx) = (id.to_string(), found_tx.clone());
             work.spawn(async move {
                 let search = async {
                     for _ in 0..HOST_LOOKUPS {
                         let report = |r: Record| {
                             let _ = tx.send(Found::Dht(Box::new(r)));
                         };
-                        if rv.find_host(&id, report).await {
+                        if rv.find_host(&wanted, report).await {
                             return true;
                         }
                         tokio::time::sleep(Duration::from_secs(1)).await;
