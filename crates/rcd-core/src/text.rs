@@ -24,9 +24,9 @@ pub enum Encoding {
 /// in the text (as `\u{feff}`), so saving it back keeps it.
 pub fn decode(bytes: Vec<u8>) -> Option<(String, Encoding)> {
     let utf16 = |unit: fn([u8; 2]) -> u16| {
-        let (pairs, rest) = (bytes[2..].chunks_exact(2), bytes.len() % 2);
-        let units: Vec<u16> = pairs.map(|p| unit([p[0], p[1]])).collect();
-        String::from_utf16(&units).ok().filter(|_| rest == 0)
+        let (pairs, rest) = bytes[2..].as_chunks::<2>();
+        let units: Vec<u16> = pairs.iter().map(|&p| unit(p)).collect();
+        String::from_utf16(&units).ok().filter(|_| rest.is_empty())
     };
     if bytes.starts_with(&[0xff, 0xfe]) {
         return utf16(u16::from_le_bytes).map(|text| (text, Encoding::Utf16Le));
