@@ -85,6 +85,7 @@ fn platform_open(target: &str, kind: Kind) -> Result<String> {
 fn platform_open(target: &str, _kind: Kind) -> Result<String> {
     use std::os::windows::process::CommandExt as _;
     const SCRIPT: &str = r#"
+try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false } catch {}
 $t = $env:RCD_OPEN
 try { Start-Process -FilePath $t -ErrorAction Stop; $t; exit 0 } catch {}
 $app = Get-StartApps | Where-Object { $_.Name -like "*$t*" } | Sort-Object { $_.Name.Length } | Select-Object -First 1

@@ -26,6 +26,7 @@ use crate::protocol::{HostInfo, Image, Op};
 use crate::tools::{self, Outcome};
 
 pub mod cli;
+pub mod models;
 
 pub const ANTHROPIC_API_URL: &str = "https://api.anthropic.com";
 pub const DEFAULT_MODEL: &str = "claude-opus-5-5";
@@ -842,13 +843,48 @@ pub fn system_prompt(host: &HostInfo) -> String {
          Tool results over 50,000 characters are cut in the middle, and every result stays in the \
          conversation: read large files in parts (offset/limit) and filter command output (grep, Select-String, \
          head) instead of printing everything.\n\n\
-         Reply in the language the user writes in.{screen}",
+         {powershell}Reply in the language the user writes in.{screen}",
+        powershell = powershell_prompt(&host.shell),
         screen = if host.screen { SCREEN_PROMPT } else { "" },
         name = host.name,
         id = crate::identity::format_id(&host.id),
         os = host.os,
         root = host.root,
         shell = host.shell,
+    )
+}
+
+/// How to write commands for a Windows host (`HostInfo::shell`; plain `powershell` from hosts
+/// older than `powershell`, which run Windows PowerShell).
+fn powershell_prompt(shell: &str) -> String {
+    let shell = shell.to_lowercase();
+    if !shell.contains("powershell") {
+        return String::new();
+    }
+    let core = shell.contains("powershell 7");
+    // By name in 5.1; PowerShell 7 dropped that name's meaning and takes a code page.
+    let ansi = if core { "1252" } else { "Default" };
+    let version = if core {
+        ""
+    } else {
+        "- This is Windows PowerShell 5.1: `&&`, `||`, `??`, `?.` and `a ? b : c` are syntax errors there. Use `;` and \
+         `if`, and check `$LASTEXITCODE` after a program.\n"
+    };
+    format!(
+        "Writing PowerShell for this computer:\n\
+         {version}\
+         - The bash tool takes a whole script, of any length, as `command`. Do not save a .ps1 only to run it, and do \
+         not wrap commands in `powershell -Command` or `-File`.\n\
+         - To run a script file that is there already: `& '.\\folder\\name.ps1' -Param value`. A bare `name.ps1` is not \
+         looked up in the current folder.\n\
+         - Quote every path, in single quotes when it has no variable, and use -LiteralPath for names with [ ]. Use \
+         `$env:USERPROFILE` and `[Environment]::GetFolderPath('Desktop')` instead of guessing a folder: Desktop and \
+         Documents are often inside OneDrive, and their names may be translated.\n\
+         - Read text files with the read tool, which recognizes their encoding. Get-Content assumes UTF-8 here: if \
+         accents come out as `�`, the file is ANSI, so pass `-Encoding {ansi}`, also when writing it back.\n\
+         - In double quotes write `${{name}}:` when a colon follows a variable. The escape character is the backtick, \
+         not the backslash.\n\
+         - After an error, read the line and column it names and fix that; do not resend the same script.\n\n"
     )
 }
 
@@ -1021,7 +1057,7 @@ fn file_tool_definitions() -> Value {
         },
         {
             "name": "bash",
-            "description": "Run a non-interactive shell command on the remote computer, in the working directory, and return its stdout, stderr and exit code. Uses the remote shell named in the system prompt (PowerShell on Windows).",
+            "description": "Run a non-interactive shell command on the remote computer, in the working directory, and return its stdout, stderr and exit code. Uses the remote shell named in the system prompt (PowerShell on Windows). The command can be a whole multi-line script; it is run exactly as written, with no extra quoting or escaping needed.",
             "input_schema": {
                 "type": "object",
                 "properties": {
@@ -1262,6 +1298,19 @@ mod tests {
         };
         assert_eq!(turn.usage, expected);
         assert_eq!(turn.usage.total_input(), 3212);
+    }
+
+    #[test]
+    fn windows_hosts_get_the_powershell_rules_of_their_version() {
+        assert_eq!(powershell_prompt("/bin/zsh"), "");
+        for old in ["powershell", "Windows PowerShell 5.1"] {
+            assert!(powershell_prompt(old).contains("syntax errors there"), "{old}");
+        }
+        let new = powershell_prompt("PowerShell 7 (pwsh)");
+        assert!(
+            !new.contains("5.1") && new.contains("${name}:") && new.contains(r"'.\folder\name.ps1'"),
+            "{new}"
+        );
     }
 
     #[test]

@@ -12,7 +12,7 @@ use crate::icons::{icon, Icon};
 use crate::selectable_text::{selection_key, SelectableText};
 use crate::theme::{self, color};
 use crate::ui::{action_button, badge, icon_button, pulse_dot, spinner, tooltip, ButtonVariant, Ellipsis as _};
-use crate::workspace::{button, header_button, ConnectState, Workspace, EFFORTS, MODELS};
+use crate::workspace::{button, header_button, ConnectState, Workspace, EFFORTS};
 use rcd_core::agent::Backend;
 
 impl Workspace {
@@ -679,7 +679,7 @@ impl Workspace {
                     .text_color(color(theme::MUTED))
                     .child(div().min_w_0().ellipsis().font_family(theme::code_family()).child(config.base_url.clone()))
                     .child("·")
-                    .child(div().min_w_0().ellipsis().child(format!("{} ({})", MODELS[self.model_ix], EFFORTS[self.effort_ix]))),
+                    .child(div().min_w_0().ellipsis().child(format!("{} ({})", self.model_name(), EFFORTS[self.effort()]))),
             )
             .child(hint(if api {
                 "Cobrado por token na sua conta da Anthropic. O histórico vai com cache automático (relido a 10% do preço), resultados grandes são cortados em ~12 mil tokens e só as 3 capturas de tela mais recentes ficam na conversa."

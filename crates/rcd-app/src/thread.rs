@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     div, list, prelude::*, px, AnyElement, ClipboardItem, Context, Entity, Focusable, FontWeight, Hsla, ListAlignment, ListOffset,
-    ListState, WeakEntity, Window,
+    ListState, SharedString, WeakEntity, Window,
 };
 use rcd_core::identity;
 use serde_json::Value;
@@ -19,7 +19,7 @@ use crate::menus::{access_color, access_icon, Menu};
 use crate::selectable_text::{selection_key, SelectableText, TextSelection};
 use crate::theme::{self, color};
 use crate::ui::{badge, icon_button, popover_above, pulse_dot, spinner, tooltip, Ellipsis as _};
-use crate::workspace::{bar, header_button, Workspace, EFFORTS, MODELS};
+use crate::workspace::{bar, header_button, Workspace, EFFORTS};
 use rcd_core::protocol::Access;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -553,18 +553,18 @@ impl Workspace {
                                 .when(!closed, |d| d.on_click(cx.listener(|this, _, _, cx| this.pick_attachments(cx))))
                                 .when(closed, |d| d.cursor_default()),
                         )
-                        .child(self.render_composer_menu(Menu::Model, Icon::Sparkle, MODELS[self.model_ix], "Modelo do Claude", cx))
+                        .child(self.render_composer_menu(Menu::Model, Icon::Sparkle, self.model_name(), "Modelo do Claude", cx))
                         .child(self.render_composer_menu(
                             Menu::Effort,
                             Icon::Bulb,
-                            EFFORTS[self.effort_ix],
+                            EFFORTS[self.effort()].into(),
                             "Esforço de raciocínio (thinking)",
                             cx,
                         ))
                         .child(self.render_composer_menu(
                             Menu::Access,
                             access_icon(self.access),
-                            self.access.label(),
+                            self.access.label().into(),
                             "O que o Claude pode fazer no computador remoto",
                             cx,
                         ))
@@ -596,7 +596,7 @@ impl Workspace {
         &self,
         kind: Menu,
         glyph: Icon,
-        value: &'static str,
+        value: SharedString,
         hint: &'static str,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {

@@ -337,7 +337,7 @@ prevalecem sobre a interface.
 | `RCD_CLAUDE_PATH` | procurado no `PATH` | Caminho do executável `claude` |
 | `ANTHROPIC_API_KEY` | nenhum | Chave da API, quando nenhuma foi salva no app |
 | `ANTHROPIC_BASE_URL` | `https://api.anthropic.com` | Endereço da API |
-| `RCD_MODEL` | `claude-opus-5-5` | Modelo inicial (`claude-opus-5-5`, `claude-sonnet-5-5`, `claude-haiku-5-5`) |
+| `RCD_MODEL` | `claude-opus-5-5` | ID do modelo inicial. A lista no app vem do próprio Claude Code CLI ou da API |
 | `RCD_EFFORT` | `medium` | Esforço inicial: `low`, `medium`, `high`, `xhigh` ou `max` |
 | `RCD_PORT` | `47800` | Porta UDP do app (se estiver ocupada, usa qualquer uma livre) |
 | `RCD_ROOT` | pasta do usuário | Diretório de trabalho do host |

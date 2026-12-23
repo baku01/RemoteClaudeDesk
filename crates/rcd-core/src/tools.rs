@@ -7,7 +7,9 @@ use std::time::Duration;
 
 use tokio::io::AsyncReadExt;
 
+use crate::powershell;
 use crate::protocol::{Access, Image, Op};
+use crate::text::{self, Encoding};
 
 const DEFAULT_READ_LIMIT: usize = 2000;
 const MAX_LINE_CHARS: usize = 2000;
@@ -130,8 +132,10 @@ pub async fn read_raw(path: &Path) -> Outcome {
         Err(e) => return Outcome::err(format!("cannot read {}: {e}", path.display())),
     }
     match tokio::fs::read(path).await {
-        Ok(bytes) if bytes[..bytes.len().min(8192)].contains(&0) => Outcome::err(format!("{} is a binary file", path.display())),
-        Ok(bytes) => Outcome::ok(String::from_utf8_lossy(&bytes).into_owned()),
+        Ok(bytes) => match text::decode(bytes) {
+            Some((text, _)) => Outcome::ok(text.strip_prefix('\u{feff}').unwrap_or(&text)),
+            None => Outcome::err(format!("{} is a binary file", path.display())),
+        },
         Err(e) => Outcome::err(format!("cannot read {}: {e}", path.display())),
     }
 }
@@ -201,17 +205,17 @@ pub async fn read(path: &Path, offset: Option<usize>, limit: Option<usize>) -> O
                 Ok(b) => b,
                 Err(e) => return Outcome::err(format!("cannot read {}: {e}", path.display())),
             };
-            if bytes[..bytes.len().min(8192)].contains(&0) {
-                if mislabeled {
-                    return Outcome::err(format!("{}{}", path.display(), not_an_image(&bytes)));
-                }
-                return Outcome::err(format!("{} is a binary file ({} bytes)", path.display(), bytes.len()));
+            let head = bytes[..bytes.len().min(8)].to_vec();
+            match text::decode(bytes) {
+                Some((text, _)) => text,
+                None if mislabeled => return Outcome::err(format!("{}{}", path.display(), not_an_image(&head))),
+                None => return Outcome::err(format!("{} is a binary file ({size} bytes)", path.display())),
             }
-            String::from_utf8_lossy(&bytes).into_owned()
         }
     };
     // Lines are shown without their \r; `edit` maps LF snippets back onto CRLF files.
-    let lines: Vec<&str> = text.lines().collect();
+    // A byte order mark is invisible, and would end up in a copied snippet.
+    let lines: Vec<&str> = text.strip_prefix('\u{feff}').unwrap_or(&text).lines().collect();
     let total = lines.len();
     let start = offset.unwrap_or(1).max(1);
     let limit = limit.unwrap_or(DEFAULT_READ_LIMIT).max(1);
@@ -307,7 +311,7 @@ pub async fn write(path: &Path, content: &str) -> Outcome {
         }
     }
     let existed = tokio::fs::metadata(path).await.is_ok();
-    match tokio::fs::write(path, content).await {
+    match tokio::fs::write(path, powershell::file_bytes(path, content).as_bytes()).await {
         Ok(()) => Outcome::ok(format!(
             "{} {} ({} bytes)",
             if existed { "Overwrote" } else { "Created" },
@@ -325,8 +329,9 @@ pub async fn edit(path: &Path, old: &str, new: &str, replace_all: bool) -> Outco
     if old == new {
         return Outcome::err("old_string and new_string are identical");
     }
-    let text = match tokio::fs::read_to_string(path).await {
-        Ok(t) => t,
+    let (text, encoding) = match tokio::fs::read(path).await.map(text::decode) {
+        Ok(Some(decoded)) => decoded,
+        Ok(None) => return Outcome::err(format!("{} is a binary file", path.display())),
         Err(e) => return Outcome::err(format!("cannot read {}: {e}", path.display())),
     };
     // Files with CRLF endings: `read` showed them as LF, so match and write in CRLF.
@@ -353,9 +358,20 @@ pub async fn edit(path: &Path, old: &str, new: &str, replace_all: bool) -> Outco
     } else {
         text.replacen(&old, &new, 1)
     };
-    match tokio::fs::write(path, updated).await {
+    // Saved as it was, for the programs that read it; as UTF-8 only if the new text needs it.
+    let (bytes, note) = match encoding {
+        Encoding::Utf8 => (powershell::file_bytes(path, &updated).as_bytes().to_vec(), ""),
+        _ => match text::encode(&updated, encoding) {
+            Some(bytes) => (bytes, ""),
+            None => (
+                powershell::file_bytes(path, &updated).as_bytes().to_vec(),
+                ". The file was in Windows-1252, which lacks a character of the new text, so it is now UTF-8",
+            ),
+        },
+    };
+    match tokio::fs::write(path, bytes).await {
         Ok(()) => Outcome::ok(format!(
-            "Edited {} ({} replacement{})",
+            "Edited {} ({} replacement{}){note}",
             path.display(),
             if replace_all { count } else { 1 },
             if replace_all && count != 1 { "s" } else { "" }
@@ -368,10 +384,11 @@ fn crlf(s: &str) -> String {
     s.replace("\r\n", "\n").replace('\n', "\r\n")
 }
 
-/// The shell `bash` commands run in: the user's shell on macOS/Linux, PowerShell on Windows.
+/// The shell `bash` commands run in: the user's shell on macOS/Linux, PowerShell on Windows
+/// (and which one).
 pub fn shell_name() -> String {
     if cfg!(windows) {
-        "powershell".into()
+        powershell::shell().name().into()
     } else {
         unix_shell()
     }
@@ -447,6 +464,7 @@ pub(crate) fn login_environment() -> Option<&'static [(String, String)]> {
     LOGIN_ENV.get_or_init(login_env).as_deref()
 }
 
+/// The command in the user's shell (macOS and Linux; for Windows see `powershell`).
 fn shell_command(command: &str, cwd: &Path, access: Access) -> tokio::process::Command {
     if cfg!(target_os = "macos") && access < Access::FullAccess {
         let mut profile = SEATBELT_PROFILE.to_string();
@@ -469,13 +487,6 @@ fn shell_command(command: &str, cwd: &Path, access: Access) -> tokio::process::C
         if let Some(env) = LOGIN_ENV.get().and_then(Option::as_ref) {
             c.env_clear().envs(env.iter().map(|(k, v)| (k, v)));
         }
-        c
-    } else if cfg!(windows) {
-        let mut c = tokio::process::Command::new("powershell.exe");
-        c.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command]);
-        // The app has no console; without this every command would flash a console window.
-        #[cfg(windows)]
-        c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         c
     } else {
         // A login shell, so a host app started from the Dock/Finder still gets the user's PATH.
@@ -529,7 +540,19 @@ pub async fn bash(command: &str, cwd: &Path, timeout_ms: Option<u64>, access: Ac
         let env = tokio::task::spawn_blocking(login_env).await.ok().flatten();
         let _ = LOGIN_ENV.set(env);
     }
-    let mut cmd = shell_command(command, cwd, access);
+    // Windows: the command as a script file, there until this returns or is dropped.
+    let script = if cfg!(windows) {
+        match powershell::Script::new(command) {
+            Ok(script) => Some(script),
+            Err(e) => return Outcome::err(format!("cannot save the command to run it: {e}")),
+        }
+    } else {
+        None
+    };
+    let mut cmd = match &script {
+        Some(script) => script.command(powershell::shell()),
+        None => shell_command(command, cwd, access),
+    };
     cmd.current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -556,14 +579,14 @@ pub async fn bash(command: &str, cwd: &Path, timeout_ms: Option<u64>, access: Ac
         Err(_) => Outcome::err(format!("command timed out after {} s and was killed", timeout.as_secs())),
         Ok(Err(e)) => Outcome::err(format!("command failed: {e}")),
         Ok(Ok((out, err, status, detached))) => {
-            let mut text = String::from_utf8_lossy(&out).into_owned();
+            let mut text = text::decode_output(&out);
             if detached {
                 if !text.is_empty() && !text.ends_with('\n') {
                     text.push('\n');
                 }
                 text.push_str("[a program started by this command is still running; its later output is not captured]\n");
             }
-            let err = String::from_utf8_lossy(&err);
+            let err = text::decode_output(&err);
             if !err.trim().is_empty() {
                 if !text.is_empty() && !text.ends_with('\n') {
                     text.push('\n');
@@ -571,7 +594,7 @@ pub async fn bash(command: &str, cwd: &Path, timeout_ms: Option<u64>, access: Ac
                 text.push_str("[stderr]\n");
                 text.push_str(&err);
             }
-            let code = status.code();
+            let code = script.as_ref().and_then(powershell::Script::exit_code).or(status.code());
             if code != Some(0) {
                 if !text.is_empty() && !text.ends_with('\n') {
                     text.push('\n');
@@ -755,6 +778,22 @@ mod tests {
         let r = edit(&file, "a\nb", "a\nB", false).await;
         assert!(r.ok, "{}", r.output);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "a\r\nB\r\nc\r\n");
+    }
+
+    /// Files saved by old Windows programs: accents are read, and survive an edit.
+    #[tokio::test]
+    async fn ansi_files_are_read_and_edited_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("w.txt");
+        std::fs::write(&file, b"a\xe7\xe3o \x97 um\r\n").unwrap();
+        assert_eq!(read_raw(&file).await.output, "ação — um\r\n");
+        assert!(read(&file, None, None).await.output.contains("1: ação — um\n"));
+        let r = edit(&file, "um", "é", false).await;
+        assert!(r.ok, "{}", r.output);
+        assert_eq!(std::fs::read(&file).unwrap(), b"a\xe7\xe3o \x97 \xe9\r\n");
+        let r = edit(&file, "é", "日本", false).await;
+        assert!(r.output.contains("now UTF-8"), "{}", r.output);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "ação — 日本\r\n");
     }
 
     #[tokio::test]

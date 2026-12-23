@@ -4,13 +4,14 @@
 
 use std::time::{Duration, Instant};
 
-use gpui::{actions, div, prelude::*, px, Context, Entity, FocusHandle, KeyDownEvent, Subscription, Window};
+use gpui::{actions, div, prelude::*, px, Context, Entity, FocusHandle, KeyDownEvent, ScrollHandle, Subscription, Window};
 
 use crate::icons::{icon, Icon};
 use crate::text_field::{TextField, TextFieldEvent};
 use crate::theme::{self, color};
 use crate::ui::{enter, menu_item, menu_title, popover};
-use crate::workspace::{ConnectState, Workspace, DEFAULT_EFFORT, EFFORTS, MODELS};
+use crate::workspace::{ConnectState, Workspace, DEFAULT_EFFORT, EFFORTS};
+use rcd_core::agent::models::ModelInfo;
 use rcd_core::protocol::Access;
 
 actions!(remote_claude_desk, [ToggleEditor, ToggleFiles]);
@@ -53,6 +54,8 @@ pub struct OpenMenu {
 pub struct MenuState {
     focus: FocusHandle,
     model_filter: Entity<TextField>,
+    /// The rows, which scroll when the service lists many models.
+    scroll: ScrollHandle,
     openings: usize,
     /// A click outside closes the menu on mouse down; if that click was on the menu's own
     /// trigger, its click handler must not reopen it.
@@ -67,6 +70,7 @@ impl MenuState {
             TextFieldEvent::Changed => {
                 if let Some(menu) = &mut this.menu {
                     menu.highlighted = 0;
+                    this.menus.scroll.scroll_to_item(0);
                 }
                 cx.notify();
             }
@@ -78,6 +82,7 @@ impl MenuState {
         Self {
             focus: cx.focus_handle(),
             model_filter,
+            scroll: ScrollHandle::new(),
             openings: 0,
             dismissed: None,
             _subscriptions: vec![subscription],
@@ -104,16 +109,18 @@ impl Workspace {
     // ---------------------------------------------------------------------------------------
     // Menus
 
-    /// The choices `kind` lists right now, as indices into `MODELS` or `EFFORTS`.
+    /// The choices `kind` lists right now, as indices into `models` or `EFFORTS`.
     fn menu_entries(&self, kind: Menu, cx: &Context<Self>) -> Vec<usize> {
         match kind {
             Menu::Model => {
                 let filter = self.menus.model_filter.read(cx).text().trim().to_lowercase();
-                (0..MODELS.len()).filter(|&i| MODELS[i].contains(filter.as_str())).collect()
+                let matches = |m: &ModelInfo| m.id.contains(&filter) || m.name.to_lowercase().contains(&filter);
+                (0..self.models.len()).filter(|&i| matches(&self.models[i])).collect()
             }
             // The default first, as Delta lists it.
             Menu::Effort => std::iter::once(DEFAULT_EFFORT)
                 .chain((0..EFFORTS.len()).filter(|&i| i != DEFAULT_EFFORT))
+                .filter(|&i| self.accepts_effort(i))
                 .collect(),
             Menu::Access => (0..Access::ALL.len()).collect(),
         }
@@ -121,8 +128,8 @@ impl Workspace {
 
     fn current(&self, kind: Menu) -> usize {
         match kind {
-            Menu::Model => self.model_ix,
-            Menu::Effort => self.effort_ix,
+            Menu::Model => self.models.iter().position(|m| m.id == self.model).unwrap_or(0),
+            Menu::Effort => self.effort(),
             Menu::Access => Access::ALL.iter().position(|a| *a == self.access).unwrap_or(0),
         }
     }
@@ -142,6 +149,7 @@ impl Workspace {
         }
         let current = self.current(kind);
         let highlighted = self.menu_entries(kind, cx).iter().position(|&i| i == current).unwrap_or(0);
+        self.menus.scroll.scroll_to_item(highlighted);
         self.menus.openings += 1;
         self.menu = Some(OpenMenu {
             kind,
@@ -181,6 +189,7 @@ impl Workspace {
         if let Some(menu) = &mut self.menu {
             if len > 0 {
                 menu.highlighted = (menu.highlighted as isize + delta).rem_euclid(len) as usize;
+                self.menus.scroll.scroll_to_item(menu.highlighted);
                 cx.notify();
             }
         }
@@ -197,7 +206,12 @@ impl Workspace {
 
     fn choose(&mut self, kind: Menu, choice: usize, window: &mut Window, cx: &mut Context<Self>) {
         match kind {
-            Menu::Model => self.model_ix = choice,
+            Menu::Model => {
+                // The list may have been refreshed since the menu was drawn.
+                if let Some(model) = self.models.get(choice) {
+                    self.model.clone_from(&model.id);
+                }
+            }
             Menu::Effort => self.effort_ix = choice,
             Menu::Access => {
                 let next = Access::ALL[choice];
@@ -235,7 +249,16 @@ impl Workspace {
         let entries = self.menu_entries(kind, cx);
         let rows = entries.iter().enumerate().map(|(pos, &choice)| {
             let label = match kind {
-                Menu::Model => div().child(MODELS[choice]),
+                Menu::Model => {
+                    let model = &self.models[choice];
+                    div()
+                        .flex()
+                        .gap(px(6.))
+                        .child(model.name.clone())
+                        .when(model.name != model.id, |d| {
+                            d.child(div().text_color(color(theme::DIM)).child(model.id.clone()))
+                        })
+                }
                 Menu::Effort => div().flex().gap(px(6.)).child(EFFORTS[choice]).when(choice == DEFAULT_EFFORT, |d| {
                     d.child(div().text_color(color(theme::MUTED)).child("(padrão)"))
                 }),
@@ -292,7 +315,27 @@ impl Workspace {
                 Menu::Effort => d.w(px(220.)).child(menu_title("Esforço de raciocínio")),
                 Menu::Access => d.w(px(270.)).child(menu_title("Acesso do Claude")),
             })
-            .children(rows)
+            .child(
+                div()
+                    .id("menu-rows")
+                    .flex()
+                    .flex_col()
+                    .max_h(px(320.))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.menus.scroll)
+                    .children(rows),
+            )
+            .when_some(self.models_error.clone().filter(|_| kind == Menu::Model), |d, error| {
+                d.child(
+                    div()
+                        .px(px(8.))
+                        .py(px(6.))
+                        .text_size(px(11.5))
+                        .line_height(px(16.))
+                        .text_color(color(theme::YELLOW))
+                        .child(format!("Não consegui atualizar a lista de modelos: {error}")),
+                )
+            })
             // What the highlighted mode means on this host (Windows cannot confine commands).
             .when(kind == Menu::Access, |d| {
                 let os = match &self.connect {

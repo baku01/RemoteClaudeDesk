@@ -9,6 +9,7 @@ use gpui::{
     actions, div, prelude::*, px, Animation, AnimationExt as _, AsyncWindowContext, ClipboardItem, Context, CursorStyle, Entity,
     FocusHandle, Focusable, FontWeight, MouseButton, MouseMoveEvent, Pixels, SharedString, Subscription, Task, WeakEntity, Window,
 };
+use rcd_core::agent::models::{self, ModelInfo};
 use rcd_core::agent::{self, Agent, AgentConfig, AgentEvent, Backend, ClaudeSettings, Usage};
 use rcd_core::controller::{self, ConnectStatus, RemoteSession, SessionEvent};
 use rcd_core::history::{self, SessionMeta};
@@ -43,10 +44,18 @@ pub enum UpdateState {
 
 const UPDATE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
 
-pub const MODELS: [&str; 3] = ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"];
 pub const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 /// `medium`: the index of `agent::DEFAULT_EFFORT`.
 pub const DEFAULT_EFFORT: usize = 1;
+
+/// `models` with `id` among them.
+fn with_model(mut models: Vec<ModelInfo>, id: &str) -> Vec<ModelInfo> {
+    if !models.iter().any(|m| m.id == id) {
+        models.insert(0, ModelInfo::unlisted(id));
+    }
+    models
+}
+
 const HOST_LOG_LIMIT: usize = 500;
 const PROMPT_HISTORY_LIMIT: usize = 60;
 
@@ -165,7 +174,13 @@ pub struct Workspace {
     pub editor_focus: FocusHandle,
     pub find: FindState,
     pub connect: ConnectState,
-    pub model_ix: usize,
+    /// The models to choose from: what the service listed, or a fallback until it does.
+    pub models: Vec<ModelInfo>,
+    /// Why the service's list could not be had.
+    pub models_error: Option<SharedString>,
+    /// The chosen model's ID.
+    pub model: String,
+    /// The chosen effort; `effort` is the one in use.
     pub effort_ix: usize,
     /// What Claude may do on the host (the access menu); kept across sessions.
     pub access: Access,
@@ -259,7 +274,6 @@ impl Workspace {
         let my_id = identity.id.clone();
         let claude = ClaudeSettings::load();
         let config = AgentConfig::from_settings(&claude);
-        let model_ix = MODELS.iter().position(|m| *m == config.model).unwrap_or(0);
         let effort_ix = config
             .effort
             .as_deref()
@@ -296,7 +310,9 @@ impl Workspace {
             editor_focus: cx.focus_handle(),
             find,
             connect: ConnectState::Idle { error: None },
-            model_ix,
+            models: with_model(models::fallback(), &config.model),
+            models_error: None,
+            model: config.model,
             effort_ix,
             access: Access::default(),
             id_copied: false,
@@ -403,8 +419,46 @@ impl Workspace {
         AgentConfig::from_settings(&self.claude)
     }
 
+    /// A fresh list from the service. The chosen model stays, unless the service does not have
+    /// it; one asked for by `RCD_MODEL` stays anyway.
+    fn set_models(&mut self, listed: anyhow::Result<Vec<ModelInfo>>) {
+        match listed {
+            Ok(mut listed) => {
+                let env = std::env::var("RCD_MODEL").is_ok_and(|m| m == self.model);
+                if env {
+                    listed = with_model(listed, &self.model);
+                } else if !listed.iter().any(|m| m.id == self.model) {
+                    if let Some(model) = models::preferred(&listed) {
+                        self.model.clone_from(&model.id);
+                    }
+                }
+                self.models = listed;
+                self.models_error = None;
+            }
+            Err(e) => self.models_error = Some(format!("{e:#}").into()),
+        }
+    }
+
+    pub fn model_name(&self) -> SharedString {
+        let known = self.models.iter().find(|m| m.id == self.model);
+        known.map_or(&self.model, |m| &m.name).clone().into()
+    }
+
+    pub fn accepts_effort(&self, ix: usize) -> bool {
+        let model = self.models.iter().find(|m| m.id == self.model);
+        model.is_none_or(|m| m.accepts_effort(EFFORTS[ix]))
+    }
+
+    /// The effort in use, as an index into `EFFORTS`: the chosen one, or the nearest below (else
+    /// above) that the model accepts.
+    pub fn effort(&self) -> usize {
+        let below = (0..=self.effort_ix).rev();
+        let above = self.effort_ix + 1..EFFORTS.len();
+        below.chain(above).find(|&ix| self.accepts_effort(ix)).unwrap_or(self.effort_ix)
+    }
+
     /// Looks for the Claude Code CLI (and asks its version), or checks the API key against the
-    /// API (free: it lists models).
+    /// API (free), and refreshes the list of models.
     pub fn check_claude_status(&mut self, cx: &mut Context<Self>) {
         self.claude_online = None;
         self.claude_check += 1;
@@ -416,6 +470,18 @@ impl Workspace {
                 Backend::Anthropic => agent::check(&config).await.then(String::new),
             }
         });
+        let config = self.claude_config();
+        let listing = self.rt.spawn(async move { models::list(&config).await });
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            let Ok(listed) = listing.await else { return };
+            let _ = this.update(cx, |this, cx| {
+                if this.claude_check == seq {
+                    this.set_models(listed);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             let found = check.await.ok().flatten();
             let _ = this.update(cx, |this, cx| {
@@ -865,8 +931,8 @@ impl Workspace {
         session.set_access(self.access);
         let (agent_tx, agent_rx) = mpsc::unbounded_channel();
         let mut config = self.claude_config();
-        config.model = MODELS[self.model_ix].into();
-        config.effort = Some(EFFORTS[self.effort_ix].into());
+        config.model.clone_from(&self.model);
+        config.effort = Some(EFFORTS[self.effort()].into());
         self.rt
             .spawn(agent_loop(Agent::new(config, &info), info.clone(), session.clone(), agent_rx, tx));
         self.pump(rx, window, cx);
@@ -1012,7 +1078,7 @@ impl Workspace {
 
     pub fn send_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.composer.read(cx).text().trim().to_string();
-        let (model, effort) = (MODELS[self.model_ix].to_string(), EFFORTS[self.effort_ix].to_string());
+        let (model, effort) = (self.model.clone(), EFFORTS[self.effort()].to_string());
         // Not while an attachment is still being prepared: it would go with the next prompt.
         let attaching = self.attaching > 0;
         let has_images = !self.attachments.is_empty();
@@ -1915,6 +1981,13 @@ mod tests {
     #[test]
     fn effort_menu_default_is_the_agents() {
         assert_eq!(EFFORTS[DEFAULT_EFFORT], agent::DEFAULT_EFFORT);
-        assert!(MODELS.contains(&agent::DEFAULT_MODEL));
+    }
+
+    #[test]
+    fn a_model_asked_for_is_always_listed() {
+        let listed = with_model(models::fallback(), agent::DEFAULT_MODEL);
+        assert_eq!(listed, models::fallback());
+        let listed = with_model(listed, "claude-novo");
+        assert_eq!(listed[0], ModelInfo::unlisted("claude-novo"));
     }
 }

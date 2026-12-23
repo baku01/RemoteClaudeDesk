@@ -210,6 +210,50 @@ fn resolve(path: PathBuf) -> Executable {
     Executable::plain(path)
 }
 
+async fn installed() -> Result<Executable> {
+    match located() {
+        Some(exe) => Ok(exe),
+        None => tokio::task::spawn_blocking(locate)
+            .await
+            .ok()
+            .flatten()
+            .ok_or_else(|| anyhow!(NOT_INSTALLED)),
+    }
+}
+
+/// The models the CLI offers this account, as it lists them in its answer to `initialize`. No
+/// prompt is sent, so nothing is spent and no session is created. The caller sets the timeout.
+pub(super) async fn models() -> Result<Value> {
+    let exe = installed().await?;
+    let mut child = exe
+        .command()
+        .args(BASE_ARGUMENTS)
+        .current_dir(workdir()?)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .with_context(|| format!("não consegui iniciar o Claude Code CLI ({})", exe.display()))?;
+    // Kept open until the answer: at its end the CLI quits.
+    let mut stdin = child.stdin.take().context("sem stdin")?;
+    let stdout = child.stdout.take().context("sem stdout")?;
+    let (tx, mut frames) = mpsc::unbounded_channel();
+    tokio::spawn(read_frames(stdout, tx));
+    let init = json!({ "type": "control_request", "request_id": "models", "request": { "subtype": "initialize" } });
+    write_line(&mut stdin, &init).await?;
+    while let Some(mut frame) = frames.recv().await {
+        if frame["type"] == "control_response" {
+            let response = &mut frame["response"];
+            if let Some(error) = response["error"].as_str() {
+                return Err(anyhow!("o Claude Code CLI recusou o pedido: {error}"));
+            }
+            return Ok(response["response"]["models"].take());
+        }
+    }
+    Err(anyhow!("o Claude Code CLI encerrou sem listar os modelos"))
+}
+
 /// `claude --version` (e.g. `2.1.345`), if the CLI is installed and runs.
 pub async fn version() -> Option<String> {
     let exe = tokio::task::spawn_blocking(locate).await.ok().flatten()?;
@@ -244,14 +288,7 @@ pub(super) struct Process {
 
 impl Process {
     async fn spawn(system: &str, model: String, effort: Option<String>, session: &Session) -> Result<Self> {
-        let exe = match located() {
-            Some(exe) => exe,
-            None => tokio::task::spawn_blocking(locate)
-                .await
-                .ok()
-                .flatten()
-                .ok_or_else(|| anyhow!(NOT_INSTALLED))?,
-        };
+        let exe = installed().await?;
         let dir = workdir()?;
         let mut cmd = exe.command();
         cmd.args(arguments(&model, effort.as_deref(), session))
@@ -347,25 +384,25 @@ pub(super) enum Session {
     Resume(String),
 }
 
+const BASE_ARGUMENTS: [&str; 12] = [
+    "-p",
+    "--output-format",
+    "stream-json",
+    "--input-format",
+    "stream-json",
+    "--verbose",
+    "--include-partial-messages",
+    // No built-in tools, MCP servers, settings, skills or slash commands of this machine:
+    // every tool is ours, and acts on the remote one.
+    "--tools=",
+    "--strict-mcp-config",
+    "--setting-sources=",
+    "--disable-slash-commands",
+    "--allowedTools=mcp__rcd__*",
+];
+
 fn arguments(model: &str, effort: Option<&str>, session: &Session) -> Vec<String> {
-    let mut args: Vec<String> = [
-        "-p",
-        "--output-format",
-        "stream-json",
-        "--input-format",
-        "stream-json",
-        "--verbose",
-        "--include-partial-messages",
-        // No built-in tools, MCP servers, settings, skills or slash commands of this machine:
-        // every tool is ours, and acts on the remote one.
-        "--tools=",
-        "--strict-mcp-config",
-        "--setting-sources=",
-        "--disable-slash-commands",
-        "--allowedTools=mcp__rcd__*",
-    ]
-    .map(String::from)
-    .to_vec();
+    let mut args = BASE_ARGUMENTS.map(String::from).to_vec();
     args.push(format!("--model={model}"));
     if super::adaptive_thinking(model) {
         // Claude 5 thinks by default but hides it; the summary is what the thread shows.

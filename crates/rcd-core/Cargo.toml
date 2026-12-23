@@ -12,6 +12,8 @@ license.workspace = true
 anyhow = "1"
 base64 = "0.22"
 directories = "6"
+# Files and program output in Windows' ANSI code page (see `text`).
+encoding_rs = "0.8"
 futures-util = "0.3"
 gethostname = "1"
 if-addrs = "0.15"

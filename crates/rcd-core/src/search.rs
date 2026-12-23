@@ -73,7 +73,7 @@ pub fn grep(dir: &Path, q: &GrepQuery) -> Result<String> {
             if line.contains(&0) {
                 break;
             }
-            let text = String::from_utf8_lossy(&line);
+            let text = crate::text::decode_line(&line);
             let text = text.trim_end_matches(['\n', '\r']);
             if re.is_match(text) {
                 if count == limit {
